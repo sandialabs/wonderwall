@@ -280,8 +280,7 @@ class TestHelpers:
             - No exception; defaults are used.
         """
         # Arrange
-        import wonderwall.dns as dns
-        import wonderwall.proxy_config as proxy_config
+        from wonderwall import dns, proxy_config
 
         monkeypatch.setenv("DNS_PORT", "abc")
         monkeypatch.setenv("AUTO_PROXY_RECHECK_SECONDS", "-3")
