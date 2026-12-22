@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import re
 import socket
@@ -6,13 +7,15 @@ import threading
 import time
 from collections import namedtuple
 from functools import partial
-from http.server import HTTPServer, ThreadingHTTPServer, SimpleHTTPRequestHandler
+from http.server import HTTPServer, SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-import wonderwall.https_proxy as proxy_module
 import wonderwall.http_proxy as static_module
+import wonderwall.https_proxy as proxy_module
 from wonderwall.http_proxy import HttpProxyHandler
+
+log = logging.getLogger(__name__)
 
 
 def _free_port() -> int:
@@ -90,7 +93,9 @@ def method_upstream_server(tmp_path):
             self.end_headers()
             self.wfile.write(body)
 
-        do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = handle_request
+        do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = (
+            handle_request
+        )
 
     port = _free_port()
     server = HTTPServer(("127.0.0.1", port), AnyMethodHandler)
@@ -100,6 +105,65 @@ def method_upstream_server(tmp_path):
 
     UpstreamInfo = namedtuple("UpstreamInfo", ["base_url", "root", "port"])
     yield UpstreamInfo(base_url=f"http://127.0.0.1:{port}", root=tmp_path, port=port)
+
+    server.shutdown()
+    thread.join(timeout=2.0)
+
+
+@pytest.fixture()
+def recording_proxy():
+    """Stub forward proxy that records the request line of every request and replies 200.
+
+    Stands in for the upstream (corporate) proxy so tests can assert exactly what
+    the wonderwall HTTP proxy sent upstream. Yields ProxyInfo(url, received):
+    `url` is the value to use for proxy_config.PROXY_URL, and `received` is a list
+    of raw request lines (e.g. "GET http://allowed.com/x HTTP/1.1"), in arrival
+    order. An empty list means nothing was forwarded.
+    """
+    from http.server import BaseHTTPRequestHandler
+
+    received: list[str] = []
+    received_headers: list[list[tuple[str, str]]] = []
+    received_bodies: list[bytes] = []
+
+    class RecordingHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass  # suppress output
+
+        def handle_request(self):
+            received.append(self.requestline)
+            received_headers.append(list(self.headers.items()))
+            length = self.headers.get("Content-Length", "0")
+            received_bodies.append(
+                self.rfile.read(int(length)) if length.isdigit() else b""
+            )
+            body = b"stub OK"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = (
+            handle_request
+        )
+
+    port = _free_port()
+    server = ThreadingHTTPServer(("127.0.0.1", port), RecordingHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    _wait_for_port(port)
+
+    ProxyInfo = namedtuple(
+        "ProxyInfo", ["url", "received", "received_headers", "received_bodies"]
+    )
+    yield ProxyInfo(
+        url=f"http://127.0.0.1:{port}",
+        received=received,
+        received_headers=received_headers,
+        received_bodies=received_bodies,
+    )
 
     server.shutdown()
     thread.join(timeout=2.0)
@@ -122,17 +186,19 @@ def proxy_server(monkeypatch):
             while data := await reader.read(4096):
                 writer.write(data)
                 await writer.drain()
-        except Exception:
-            pass
+        except OSError:
+            log.exception("echo_handler: error while echoing data")
         finally:
             try:
                 writer.close()
-            except Exception:
-                pass
+            except OSError:
+                log.exception("echo_handler: error while closing writer")
 
     async def start():
         servers["upstream"] = await asyncio.start_server(
-            echo_handler, "", upstream_port  # all interfaces: works for both 127.0.0.1 and ::1
+            echo_handler,
+            "",
+            upstream_port,  # all interfaces: works for both 127.0.0.1 and ::1
         )
         servers["proxy"] = await asyncio.start_server(
             proxy_module.handle_tls, "127.0.0.1", proxy_port
@@ -167,5 +233,7 @@ def real_squid_proxy():
     """
     proxy_url = os.environ.get("WONDERWALL_TEST_SQUID_PROXY")
     if not proxy_url:
-        pytest.skip("WONDERWALL_TEST_SQUID_PROXY not set; no real Squid proxy available for this test")
+        pytest.skip(
+            "WONDERWALL_TEST_SQUID_PROXY not set; no real Squid proxy available for this test"
+        )
     return proxy_url

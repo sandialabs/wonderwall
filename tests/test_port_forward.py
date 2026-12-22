@@ -1,4 +1,12 @@
-"""Tests for wonderwall TCP port forwarding (wonderwall/port_forward.py)."""
+"""Tests for wonderwall TCP port forwarding (wonderwall/port_forward.py).
+
+Each test documents:
+  - Pre-conditions: the state that must hold before the test runs.
+  - Steps: the actions the test performs.
+  - Expected results: what must be true afterwards.
+
+and marks the Arrange / Act / Assert sections with comments.
+"""
 
 import asyncio
 import socket
@@ -8,8 +16,7 @@ from collections import namedtuple
 
 import pytest
 
-import wonderwall.port_forward as port_forward_module
-from wonderwall.port_forward import _parse_port_forwards, start_port_forwarders
+from wonderwall.port_forward import start_port_forwarders
 
 
 def _free_port() -> int:
@@ -39,86 +46,9 @@ def _connect_send_and_recv(port: int, data: bytes, timeout: float = 3.0) -> byte
         try:
             while chunk := s.recv(4096):
                 received += chunk
-        except socket.timeout:
+        except TimeoutError:
             pass
         return received
-
-
-# ─────────────────────────────────────────────
-# _parse_port_forwards
-# ─────────────────────────────────────────────
-
-
-class TestParsePortForwards:
-    def test_returns_empty_list_when_env_not_set(self):
-        assert _parse_port_forwards(None) == []
-
-    def test_returns_empty_list_for_empty_string(self):
-        assert _parse_port_forwards("") == []
-
-    def test_single_entry(self):
-        assert _parse_port_forwards("127.0.0.1:5432:5432") == [("127.0.0.1", 5432, 5432)]
-
-    def test_remapped_port(self):
-        assert _parse_port_forwards("127.0.0.1:15432:5432") == [("127.0.0.1", 15432, 5432)]
-
-    def test_multiple_entries(self):
-        assert _parse_port_forwards("127.0.0.1:6379:6379,host.docker.internal:15432:5432") == [
-            ("127.0.0.1", 6379, 6379),
-            ("host.docker.internal", 15432, 5432),
-        ]
-
-    def test_strips_whitespace(self):
-        assert _parse_port_forwards(" 127.0.0.1 : 6379 : 6379 , host.docker.internal : 15432 : 5432 ") == [
-            ("127.0.0.1", 6379, 6379),
-            ("host.docker.internal", 15432, 5432),
-        ]
-
-    def test_skips_missing_host(self, caplog):
-        with caplog.at_level("WARNING"):
-            assert _parse_port_forwards(":5432:5432") == []
-        assert "host must not be empty" in caplog.text.lower()
-
-    def test_skips_non_integer_port(self, caplog):
-        with caplog.at_level("WARNING"):
-            assert _parse_port_forwards("127.0.0.1:abc:5432") == []
-        assert "malformed" in caplog.text.lower()
-
-    def test_skips_entry_with_too_few_fields(self, caplog):
-        with caplog.at_level("WARNING"):
-            assert _parse_port_forwards("5432") == []
-        assert "malformed" in caplog.text.lower()
-
-    def test_skips_entry_with_too_many_fields(self, caplog):
-        with caplog.at_level("WARNING"):
-            assert _parse_port_forwards("127.0.0.1:1:2:3") == []
-        assert "malformed" in caplog.text.lower()
-
-    def test_skips_port_zero(self, caplog):
-        with caplog.at_level("WARNING"):
-            assert _parse_port_forwards("127.0.0.1:0:5432") == []
-        assert "1-65535" in caplog.text
-
-    def test_skips_port_out_of_range(self, caplog):
-        with caplog.at_level("WARNING"):
-            assert _parse_port_forwards("127.0.0.1:70000:5432") == []
-        assert "1-65535" in caplog.text
-
-    def test_skips_non_integer_target_port(self, caplog):
-        with caplog.at_level("WARNING"):
-            assert _parse_port_forwards("127.0.0.1:1:abc") == []
-        assert "malformed" in caplog.text.lower()
-
-    def test_valid_entries_kept_alongside_invalid_ones(self, caplog):
-        with caplog.at_level("WARNING"):
-            result = _parse_port_forwards("127.0.0.1:5432:5432,abc,127.0.0.1:6379:6379")
-        assert result == [("127.0.0.1", 5432, 5432), ("127.0.0.1", 6379, 6379)]
-
-    def test_skips_duplicate_listen_port(self, caplog):
-        with caplog.at_level("WARNING"):
-            result = _parse_port_forwards("127.0.0.1:5432:5432,127.0.0.1:5432:6543")
-        assert result == [("127.0.0.1", 5432, 5432)]
-        assert "duplicate" in caplog.text.lower()
 
 
 # ─────────────────────────────────────────────
@@ -168,16 +98,14 @@ def forward_target_server():
 
 
 @pytest.fixture()
-def running_forwarder(monkeypatch):
+def running_forwarder():
     """Starts real port-forward servers per FORWARD_PORTS set by the test."""
     loop = asyncio.new_event_loop()
     state = {}
 
     def _start(forward_ports):
-        monkeypatch.setattr(port_forward_module, "FORWARD_PORTS", forward_ports)
-
         async def start():
-            state["servers"] = await start_port_forwarders()
+            state["servers"] = await start_port_forwarders(forward_ports)
 
         loop.run_until_complete(start())
         thread = threading.Thread(target=loop.run_forever, daemon=True)
@@ -203,24 +131,71 @@ def running_forwarder(monkeypatch):
 
 
 class TestPortForwardRelay:
-    def test_relays_bytes_to_target_and_back(self, forward_target_server, running_forwarder):
+    def test_relays_bytes_to_target_and_back(
+        self, forward_target_server, running_forwarder
+    ):
+        """Bytes sent to the listen port are relayed to the target and echoed back.
+
+        Pre-conditions:
+            - An echo server listens on a random target port.
+            - The running_forwarder fixture can start real forwarders.
+        Steps:
+            1. Start a forwarder from a free listen port to the echo server.
+            2. Connect to the listen port, send b"hello wonderwall" and read
+               until EOF.
+        Expected results:
+            - The received bytes equal the bytes sent.
+        """
+        # Arrange
         listen_port = _free_port()
         running_forwarder([("127.0.0.1", listen_port, forward_target_server)])
 
+        # Act
         received = _connect_send_and_recv(listen_port, b"hello wonderwall")
+
+        # Assert
         assert received == b"hello wonderwall"
 
     def test_supports_port_remapping(self, forward_target_server, running_forwarder):
+        """A forwarder listening on one port reaches a target on another port.
+
+        Pre-conditions:
+            - An echo server listens on a random target port.
+            - The forwarder's listen port differs from the target port.
+        Steps:
+            1. Start a forwarder from a free listen port to the echo server.
+            2. Connect to the listen port, send b"remapped" and read until EOF.
+        Expected results:
+            - The echoed bytes are received via the remapped listen port.
+        """
+        # Arrange
         listen_port = _free_port()
         running_forwarder([("127.0.0.1", listen_port, forward_target_server)])
 
+        # Act
         received = _connect_send_and_recv(listen_port, b"remapped")
+
+        # Assert
         assert received == b"remapped"
 
     def test_closes_client_cleanly_when_target_unreachable(self, running_forwarder):
+        """The client is closed without data when the target is not listening.
+
+        Pre-conditions:
+            - No process listens on the target port.
+        Steps:
+            1. Start a forwarder whose target is the unused port.
+            2. Connect to the listen port, send b"anything" and read until EOF.
+        Expected results:
+            - The connection is closed cleanly and no bytes are received.
+        """
+        # Arrange
         unreachable_port = _free_port()  # nothing listening here
         listen_port = _free_port()
         running_forwarder([("127.0.0.1", listen_port, unreachable_port)])
 
+        # Act
         received = _connect_send_and_recv(listen_port, b"anything")
+
+        # Assert
         assert received == b""

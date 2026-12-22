@@ -37,7 +37,9 @@ class TransferStats:
         self.hostname = hostname
         self.bytes_upstream = 0
         self.bytes_downstream = 0
-        self.last_update_time = 0.0  # Start time will be set on first log_transfer_update call
+        self.last_update_time = (
+            0.0  # Start time will be set on first log_transfer_update call
+        )
         self.last_update_bytes = 0
         self.update_interval = 5.0  # seconds
         self.update_threshold = 1024 * 1024  # 1MB
@@ -73,9 +75,12 @@ class TransferStats:
                 time_since_last = 0
                 rate_kb_s = 0
 
-                log_message = "[%s] %s → %s: transferred %d bytes (up: %d, down: %d), rate: %.2f KB/s" % (
-                    self.request_id, self.addr, self.hostname, total_bytes,
-                    self.bytes_upstream, self.bytes_downstream, rate_kb_s)
+                log_message = (
+                    f"[{self.request_id}] {self.addr} → {self.hostname!r}: "
+                    f"transferred {total_bytes} bytes "
+                    f"(up: {self.bytes_upstream}, down: {self.bytes_downstream}), "
+                    f"rate: {rate_kb_s:.2f} KB/s"
+                )
 
                 log.info(log_message)
 
@@ -88,18 +93,22 @@ class TransferStats:
                 return None
 
         # Normal case: check thresholds
-        if force_logging or (current_time - self.last_update_time >= self.update_interval or
-            bytes_since_last >= self.update_threshold):
-
+        if force_logging or (
+            current_time - self.last_update_time >= self.update_interval
+            or bytes_since_last >= self.update_threshold
+        ):
             time_since_last = current_time - self.last_update_time
             if time_since_last > 0:
                 rate_kb_s = bytes_since_last / time_since_last / 1024  # KB/s
             else:
                 rate_kb_s = 0
 
-            log_message = "[%s] %s → %s: transferred %d bytes (up: %d, down: %d), rate: %.2f KB/s" % (
-                self.request_id, self.addr, self.hostname, total_bytes,
-                self.bytes_upstream, self.bytes_downstream, rate_kb_s)
+            log_message = (
+                f"[{self.request_id}] {self.addr} → {self.hostname!r}: "
+                f"transferred {total_bytes} bytes "
+                f"(up: {self.bytes_upstream}, down: {self.bytes_downstream}), "
+                f"rate: {rate_kb_s:.2f} KB/s"
+            )
 
             log.info(log_message)
 
