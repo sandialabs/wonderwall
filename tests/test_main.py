@@ -14,6 +14,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from wonderwall.__main__ import main
+from wonderwall.config import ConfigError
+
+
+@pytest.fixture(autouse=True)
+def _no_bind_check(monkeypatch, tmp_path):
+    """Skip the real port 53/80 bind check (needs privileges); keep STATIC_DIR in tmp."""
+    monkeypatch.setenv("STATIC_DIR", str(tmp_path))
+    with patch("wonderwall.__main__.check_bind_preconditions") as m:
+        yield m
+
 
 # ─────────────────────────────────────────────
 # main
@@ -163,3 +173,82 @@ class TestMain:
         assert mock_thread.call_count == 2
         mock_server.serve_forever.assert_called_once()
         mock_forward_server.serve_forever.assert_called_once()
+
+    def test_exits_when_bind_precheck_fails(self, monkeypatch, caplog, _no_bind_check):
+        """A port that cannot be bound stops startup before any service starts.
+
+        Pre-conditions:
+            - DNS_A_RECORD_IP is set to "1.2.3.4".
+            - check_bind_preconditions raises ConfigError about DNS_PORT.
+        Steps:
+            1. Run main() with asyncio.run.
+        Expected results:
+            - SystemExit(1) is raised and the error log mentions DNS_PORT.
+            - asyncio.start_server is never called.
+        """
+        # Arrange
+        monkeypatch.setenv("DNS_A_RECORD_IP", "1.2.3.4")
+        _no_bind_check.side_effect = ConfigError(["DNS_PORT=53 cannot be bound"])
+
+        # Act
+        with (
+            patch("asyncio.start_server", AsyncMock()) as mock_start,
+            patch("wonderwall.__main__.setup_logger"),
+            pytest.raises(SystemExit) as exc,
+        ):
+            asyncio.run(main())
+
+        # Assert
+        assert exc.value.code == 1
+        assert "DNS_PORT" in caplog.text
+        mock_start.assert_not_called()
+
+    def test_exits_when_service_thread_crashes(self, monkeypatch, caplog):
+        """A crashed DNS thread stops the whole process instead of leaving :443 up.
+
+        Pre-conditions:
+            - DNS_A_RECORD_IP is set to "1.2.3.4".
+            - run_dns_server raises; the HTTP server blocks forever on a
+              threading.Event; the SNI server's serve_forever never returns.
+        Steps:
+            1. Run main() with asyncio.run.
+        Expected results:
+            - SystemExit(1) is raised.
+            - A critical log record names the DNS server crash.
+        """
+        # Arrange
+        import threading
+
+        monkeypatch.setenv("DNS_A_RECORD_IP", "1.2.3.4")
+        stop = threading.Event()
+        mock_server = MagicMock()
+        mock_server.__aenter__ = AsyncMock(return_value=mock_server)
+        mock_server.__aexit__ = AsyncMock(return_value=None)
+
+        async def forever():
+            await asyncio.Event().wait()
+
+        mock_server.serve_forever = forever
+
+        # Act
+        try:
+            with (
+                patch("asyncio.start_server", AsyncMock(return_value=mock_server)),
+                patch(
+                    "wonderwall.__main__.run_dns_server",
+                    side_effect=ValueError("bad subnet"),
+                ),
+                patch(
+                    "wonderwall.__main__.run_http_proxy_and_static_server",
+                    lambda config: stop.wait(),
+                ),
+                patch("wonderwall.__main__.setup_logger"),
+                pytest.raises(SystemExit) as exc,
+            ):
+                asyncio.run(main())
+        finally:
+            stop.set()
+
+        # Assert
+        assert exc.value.code == 1
+        assert "DNS server thread crashed" in caplog.text

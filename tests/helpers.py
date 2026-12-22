@@ -1,6 +1,10 @@
 """Shared test helpers."""
 
+import dataclasses
 import struct
+import tempfile
+
+from wonderwall.config import validate_config
 
 
 def build_client_hello(
@@ -39,3 +43,16 @@ def build_client_hello(
 
     # TLS record: content_type(1) + version(2) + length(2) + handshake
     return b"\x16\x03\x01" + struct.pack("!H", len(handshake)) + handshake
+
+
+def make_config(**overrides):
+    """Build a validated Config from a minimal environment, applying field overrides.
+
+    Goes through validate_config so defaults match production. Pass Config field
+    names (e.g. ``static_domain=""``, ``allowed_hosts=[re.compile("a")]``,
+    ``proxy_url="http://p:3128"``, ``http_upstream_ports=frozenset({80})``).
+    """
+    base = validate_config(
+        {"DNS_A_RECORD_IP": "1.2.3.4", "STATIC_DIR": tempfile.gettempdir()}
+    )
+    return dataclasses.replace(base, **overrides)

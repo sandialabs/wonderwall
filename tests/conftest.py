@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import logging
 import os
 import re
@@ -11,8 +12,8 @@ from http.server import HTTPServer, SimpleHTTPRequestHandler, ThreadingHTTPServe
 
 import pytest
 
-import wonderwall.http_proxy as static_module
 import wonderwall.https_proxy as proxy_module
+from tests.helpers import make_config
 from wonderwall.http_proxy import HttpProxyHandler
 
 log = logging.getLogger(__name__)
@@ -36,22 +37,42 @@ def _wait_for_port(port: int, timeout: float = 5.0) -> None:
 
 
 @pytest.fixture()
-def static_server(tmp_path, monkeypatch):
-    """Starts a real HTTPServer on a random port serving from a temp directory."""
-    port = _free_port()
-    monkeypatch.setenv("HTTP_PORT", str(port))
-    monkeypatch.setenv("STATIC_DIR", str(tmp_path))
-    monkeypatch.setattr(static_module, "STATIC_DOMAIN", "127.0.0.1")
+def static_server(tmp_path):
+    """Starts a real HTTPServer on a random port serving from a temp directory.
 
-    handler = partial(HttpProxyHandler, directory=str(tmp_path))
+    The handler's Config starts as make_config() with an all-ports HTTP upstream
+    allowance (tests use ephemeral upstream ports) and static_domain "127.0.0.1".
+    Call ``static_server.configure(**overrides)`` to change Config fields for the
+    requests that follow.
+    """
+    port = _free_port()
+    state = {
+        "config": make_config(
+            http_port=port,
+            static_dir=str(tmp_path),
+            static_domain="127.0.0.1",
+            http_upstream_ports=frozenset(range(1, 65536)),
+        )
+    }
+
+    def handler(*args, **kwargs):
+        return HttpProxyHandler(
+            *args, directory=str(tmp_path), config=state["config"], **kwargs
+        )
+
+    def configure(**overrides):
+        state["config"] = dataclasses.replace(state["config"], **overrides)
+
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
 
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     _wait_for_port(port)
 
-    ServerInfo = namedtuple("ServerInfo", ["base_url", "root"])
-    yield ServerInfo(base_url=f"http://127.0.0.1:{port}", root=tmp_path)
+    ServerInfo = namedtuple("ServerInfo", ["base_url", "root", "configure"])
+    yield ServerInfo(
+        base_url=f"http://127.0.0.1:{port}", root=tmp_path, configure=configure
+    )
 
     server.shutdown()
     thread.join(timeout=2.0)
@@ -116,7 +137,7 @@ def recording_proxy():
 
     Stands in for the upstream (corporate) proxy so tests can assert exactly what
     the wonderwall HTTP proxy sent upstream. Yields ProxyInfo(url, received):
-    `url` is the value to use for proxy_config.PROXY_URL, and `received` is a list
+    `url` is the value to use for Config.proxy_url, and `received` is a list
     of raw request lines (e.g. "GET http://allowed.com/x HTTP/1.1"), in arrival
     order. An empty list means nothing was forwarded.
     """
@@ -170,13 +191,24 @@ def recording_proxy():
 
 
 @pytest.fixture()
-def proxy_server(monkeypatch):
+def proxy_server():
     """Starts a real SNI proxy backed by an echo upstream, both on random ports."""
     upstream_port = _free_port()
     proxy_port = _free_port()
 
-    monkeypatch.setattr(proxy_module, "UPSTREAM_PORT", upstream_port)
-    monkeypatch.setattr(proxy_module, "ALLOWED_HOSTS", [re.compile(r"localhost")])
+    state = {
+        "config": make_config(
+            upstream_port=upstream_port,
+            allowed_hosts=[re.compile(r"localhost")],
+            static_domain="",
+        )
+    }
+
+    def handle(reader, writer):
+        return proxy_module.handle_tls(state["config"], reader, writer)
+
+    def configure(**overrides):
+        state["config"] = dataclasses.replace(state["config"], **overrides)
 
     loop = asyncio.new_event_loop()
     servers = {}
@@ -200,17 +232,17 @@ def proxy_server(monkeypatch):
             "",
             upstream_port,  # all interfaces: works for both 127.0.0.1 and ::1
         )
-        servers["proxy"] = await asyncio.start_server(
-            proxy_module.handle_tls, "127.0.0.1", proxy_port
-        )
+        servers["proxy"] = await asyncio.start_server(handle, "127.0.0.1", proxy_port)
 
     loop.run_until_complete(start())
     thread = threading.Thread(target=loop.run_forever, daemon=True)
     thread.start()
     _wait_for_port(proxy_port)
 
-    ProxyInfo = namedtuple("ProxyInfo", ["proxy_port", "upstream_port"])
-    yield ProxyInfo(proxy_port=proxy_port, upstream_port=upstream_port)
+    ProxyInfo = namedtuple("ProxyInfo", ["proxy_port", "upstream_port", "configure"])
+    yield ProxyInfo(
+        proxy_port=proxy_port, upstream_port=upstream_port, configure=configure
+    )
 
     async def stop():
         for s in servers.values():
@@ -228,8 +260,9 @@ def real_squid_proxy():
     """Yields the URL of a real Squid forward proxy for integration testing, skipping if unavailable.
 
     Set via WONDERWALL_TEST_SQUID_PROXY (see .github/workflows/ci.yml), never HTTPS_PROXY --
-    the latter is read once at import time into proxy_config.PROXY_URL, so setting it globally
-    would silently route every other mock-based test through a real proxy for the whole session.
+    the latter is picked up by validate_config() as Config.proxy_url, so setting it globally
+    would silently route every other test that builds a config from the environment through a
+    real proxy for the whole session.
     """
     proxy_url = os.environ.get("WONDERWALL_TEST_SQUID_PROXY")
     if not proxy_url:

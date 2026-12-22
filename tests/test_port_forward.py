@@ -199,3 +199,68 @@ class TestPortForwardRelay:
 
         # Assert
         assert received == b""
+
+
+class TestPortForwardHalfClose:
+    def test_client_writes_still_reach_target_after_target_half_closes(
+        self, running_forwarder
+    ):
+        """A target that half-closes after a banner still receives later client data.
+
+        Pre-conditions:
+            - A target reads a chunk, sends a banner, calls shutdown(SHUT_WR),
+              then keeps reading until the client finishes.
+        Steps:
+            1. Start a forwarder to the target.
+            2. Client sends b"first", reads the banner, then sends b"second"
+               and half-closes.
+            3. Client reads until EOF.
+        Expected results:
+            - The client sees the banner followed by EOF only after finishing.
+            - The target receives b"firstsecond".
+        """
+        # Arrange
+        target_port = _free_port()
+        target_received = []
+        done = threading.Event()
+
+        def target():
+            with socket.socket() as srv:
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(("127.0.0.1", target_port))
+                srv.listen(5)
+                while True:
+                    # Skip the fixture's readiness-probe connection (sends nothing).
+                    conn, _ = srv.accept()
+                    conn.settimeout(5.0)
+                    first = conn.recv(4096)
+                    if first:
+                        break
+                    conn.close()
+                with conn:
+                    target_received.append(first)
+                    conn.sendall(b"banner")
+                    conn.shutdown(socket.SHUT_WR)
+                    while chunk := conn.recv(4096):
+                        target_received.append(chunk)
+            done.set()
+
+        threading.Thread(target=target, daemon=True).start()
+        listen_port = _free_port()
+        running_forwarder([("127.0.0.1", listen_port, target_port)])
+
+        # Act
+        with socket.socket() as s:
+            s.settimeout(3.0)
+            s.connect(("127.0.0.1", listen_port))
+            s.sendall(b"first")
+            banner = s.recv(4096)
+            s.sendall(b"second")
+            s.shutdown(socket.SHUT_WR)
+            tail = s.recv(4096)
+        done.wait(3.0)
+
+        # Assert
+        assert banner == b"banner"
+        assert tail == b""
+        assert b"".join(target_received) == b"firstsecond"

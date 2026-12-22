@@ -2,7 +2,6 @@
 
 import ipaddress
 import logging
-import os
 import re
 import socket
 
@@ -11,25 +10,29 @@ from nserver.application import DirectApplication
 from nserver.rules import ALL_QTYPES
 from nserver.transport import UDPv4Transport
 
-from wonderwall.config import env_int
-from wonderwall.https_proxy import _parse_allowed_hosts
+from wonderwall.config import Config
+from wonderwall.support.host_patterns import TrustedNames
 
 log = logging.getLogger(__name__)
 
-DNS_PORT = env_int("DNS_PORT", 53, 1, 65535)
-DNS_A_RECORD_IP = os.getenv("DNS_A_RECORD_IP", None)
-INTERNAL_SUBNET = os.getenv("INTERNAL_SUBNET", None)
-ALLOWED_HOSTS = _parse_allowed_hosts(os.getenv("ALLOWED_HOSTS"))
-
 
 def _resolve_a(
-    name: str, internal_network, fallback_ip: str, allowed_hosts=None
+    name: str,
+    internal_network,
+    fallback_ip: str,
+    allowed_hosts=None,
+    trusted: TrustedNames | None = None,
 ) -> str | int | None:
     """Return the IP for an A record: internal address if it falls in internal_network, else fallback_ip.
 
     If allowed_hosts is configured, only resolve hosts that match the allowed patterns.
     Returns None for non-allowed hosts.
+
+    The system resolver is only consulted for allowed or trusted names, so queries for
+    anything else cannot be forwarded to an outside nameserver (DNS exfiltration).
     """
+    name = name.lower().rstrip(".")
+
     # Check if host is allowed (if allowed_hosts is configured)
     is_allowed = allowed_hosts is None or any(p.fullmatch(name) for p in allowed_hosts)
 
@@ -41,6 +44,10 @@ def _resolve_a(
         else:
             log.debug("Host %s is not allowed, returning None", name)
             return None
+
+    if not is_allowed and not (trusted and trusted.matches(name)):
+        log.debug("Host %s is neither allowed nor trusted, not resolving", name)
+        return None
 
     try:
         results = socket.getaddrinfo(name, None, socket.AF_INET)
@@ -82,7 +89,7 @@ def _resolve_a(
         return None
 
 
-def _make_catch_all_a(internal_network, fallback_ip, allowed_hosts=None):
+def _make_catch_all_a(internal_network, fallback_ip, allowed_hosts=None, trusted=None):
     """Return a handler that resolves A queries, preferring internal IPs when configured.
 
     If allowed_hosts is configured, only resolves hosts that match the allowed patterns.
@@ -91,7 +98,9 @@ def _make_catch_all_a(internal_network, fallback_ip, allowed_hosts=None):
 
     def catch_all_a(query: Query):
         log.info("Got query for %s", query.name)
-        ip = _resolve_a(query.name, internal_network, fallback_ip, allowed_hosts)
+        ip = _resolve_a(
+            query.name, internal_network, fallback_ip, allowed_hosts, trusted
+        )
         if ip is None:
             log.info(
                 "Not returning A record for %s (not allowed or resolution failed)",
@@ -108,29 +117,45 @@ def _catch_all_other(_: Query):
     return  # NOERROR with empty answer — domain exists, record type unsupported
 
 
-def run_dns_server():
+def run_dns_server(config: Config):
     """Start the UDP DNS server and block until it exits."""
     ns = NameServer("wonderwall")
-    internal_network = (
-        ipaddress.ip_network(INTERNAL_SUBNET, strict=False) if INTERNAL_SUBNET else None
-    )
+    internal_network = config.internal_subnet
     if internal_network is None:
         log.info(
             "INTERNAL_SUBNET not configured, all DNS queries will resolve to DNS_A_RECORD_IP (%s)",
-            DNS_A_RECORD_IP,
+            config.dns_a_record_ip,
         )
 
-    if ALLOWED_HOSTS is not None:
+    if config.allowed_hosts is not None:
         log.info(
             "ALLOWED_HOSTS configured, only resolving DNS queries for allowed hosts: %s",
-            os.getenv("ALLOWED_HOSTS"),
+            ", ".join(p.pattern for p in config.allowed_hosts),
+        )
+
+    if internal_network is not None:
+        log.info(
+            "System resolver only used for ALLOWED_HOSTS and TRUSTED_DNS_DOMAINS (%s)",
+            ", ".join(
+                ["<single-label>"] * config.trusted_dns_domains.single_label
+                + [p.pattern for p in config.trusted_dns_domains.patterns]
+            ),
         )
 
     ns.rule(re.compile(r".*"), ["A"])(
-        _make_catch_all_a(internal_network, DNS_A_RECORD_IP, ALLOWED_HOSTS)
+        _make_catch_all_a(
+            internal_network,
+            config.dns_a_record_ip,
+            config.allowed_hosts,
+            config.trusted_dns_domains,
+        )
     )
     ns.rule(re.compile(r".*"), ALL_QTYPES)(_catch_all_other)
 
-    app = DirectApplication(ns, UDPv4Transport("0.0.0.0", DNS_PORT))
-    log.info("DNS server on :%d, resolving A queries to %s", DNS_PORT, DNS_A_RECORD_IP)
+    app = DirectApplication(ns, UDPv4Transport("0.0.0.0", config.dns_port))
+    log.info(
+        "DNS server on :%d, resolving A queries to %s",
+        config.dns_port,
+        config.dns_a_record_ip,
+    )
     app.run()
