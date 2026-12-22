@@ -43,7 +43,7 @@ class TestMain:
     def test_raises_on_forward_port_collision_with_reserved_port(self, monkeypatch):
         with (
             patch("wonderwall.__main__.DNS_A_RECORD_IP", "1.2.3.4"),
-            patch("wonderwall.__main__.FORWARD_PORTS", [(443, 443)]),
+            patch("wonderwall.__main__.FORWARD_PORTS", [("127.0.0.1", 443, 443)]),
         ):
             with pytest.raises(ValueError, match="FORWARD_PORTS listen port 443"):
                 asyncio.run(main())
@@ -61,7 +61,7 @@ class TestMain:
 
         with (
             patch("wonderwall.__main__.DNS_A_RECORD_IP", "1.2.3.4"),
-            patch("wonderwall.__main__.FORWARD_PORTS", [(15432, 5432)]),
+            patch("wonderwall.__main__.FORWARD_PORTS", [("127.0.0.1", 15432, 5432)]),
             patch(
                 "wonderwall.__main__.start_port_forwarders",
                 AsyncMock(return_value=[mock_forward_server]),

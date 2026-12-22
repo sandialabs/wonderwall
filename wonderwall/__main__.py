@@ -31,7 +31,7 @@ async def main():
         raise ValueError("DNS_A_RECORD_IP environment variable is required")
 
     reserved_ports = {"SNI proxy": PROXY_PORT, "DNS server": DNS_PORT, "HTTP proxy": HTTP_PORT}
-    for listen_port, _ in FORWARD_PORTS:
+    for _, listen_port, _ in FORWARD_PORTS:
         for name, reserved_port in reserved_ports.items():
             if listen_port == reserved_port:
                 raise ValueError(
