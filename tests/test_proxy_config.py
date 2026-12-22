@@ -9,23 +9,26 @@ and marks the Arrange / Act / Assert sections with comments.
 """
 
 import asyncio
-import importlib
 import socket
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.helpers import make_config
 from wonderwall import proxy_config
+from wonderwall.config import (
+    parse_bool_flag,
+    parse_no_proxy,
+    parse_proxy_url,
+    validate_config,
+)
 from wonderwall.proxy_config import (
     _connect_via_proxy,
-    _env_flag,
-    _get_proxy_url,
-    _hostname_bypasses_proxy,
-    _parse_no_proxy,
     _parse_proxy_host_port,
     _proxy_cache_valid,
     _record_proxy_unresolvable,
+    hostname_bypasses_proxy,
     open_upstream_connection,
     open_upstream_http_connection,
 )
@@ -43,7 +46,7 @@ def _reset_auto_proxy_cache():
 
 
 # ─────────────────────────────────────────────
-# _get_proxy_url
+# parse_proxy_url
 # ─────────────────────────────────────────────
 
 
@@ -54,7 +57,7 @@ class TestGetProxyUrl:
         Pre-conditions:
             - The env mapping is empty.
         Steps:
-            1. Call _get_proxy_url with an empty dict.
+            1. Call parse_proxy_url with an empty dict.
         Expected results:
             - None is returned.
         """
@@ -62,7 +65,7 @@ class TestGetProxyUrl:
         env = {}
 
         # Act
-        result = _get_proxy_url(env)
+        result = parse_proxy_url(env)
 
         # Assert
         assert result is None
@@ -73,7 +76,7 @@ class TestGetProxyUrl:
         Pre-conditions:
             - env contains only HTTPS_PROXY=http://proxy:3128.
         Steps:
-            1. Call _get_proxy_url with that env.
+            1. Call parse_proxy_url with that env.
         Expected results:
             - "http://proxy:3128" is returned.
         """
@@ -81,7 +84,7 @@ class TestGetProxyUrl:
         env = {"HTTPS_PROXY": "http://proxy:3128"}
 
         # Act
-        result = _get_proxy_url(env)
+        result = parse_proxy_url(env)
 
         # Assert
         assert result == "http://proxy:3128"
@@ -93,7 +96,7 @@ class TestGetProxyUrl:
             - env contains both HTTPS_PROXY (upper) and https_proxy (lower)
               with different values.
         Steps:
-            1. Call _get_proxy_url with that env.
+            1. Call parse_proxy_url with that env.
         Expected results:
             - The uppercase variable's value is returned.
         """
@@ -101,7 +104,7 @@ class TestGetProxyUrl:
         env = {"HTTPS_PROXY": "http://upper:3128", "https_proxy": "http://lower:3128"}
 
         # Act
-        result = _get_proxy_url(env)
+        result = parse_proxy_url(env)
 
         # Assert
         assert result == "http://upper:3128"
@@ -112,7 +115,7 @@ class TestGetProxyUrl:
         Pre-conditions:
             - env contains both HTTPS_PROXY and HTTP_PROXY with different values.
         Steps:
-            1. Call _get_proxy_url with that env.
+            1. Call parse_proxy_url with that env.
         Expected results:
             - The HTTPS_PROXY value is returned.
         """
@@ -123,7 +126,7 @@ class TestGetProxyUrl:
         }
 
         # Act
-        result = _get_proxy_url(env)
+        result = parse_proxy_url(env)
 
         # Assert
         assert result == "http://https-proxy:3128"
@@ -134,7 +137,7 @@ class TestGetProxyUrl:
         Pre-conditions:
             - env contains only http_proxy (lowercase).
         Steps:
-            1. Call _get_proxy_url with that env.
+            1. Call parse_proxy_url with that env.
         Expected results:
             - The http_proxy value is returned.
         """
@@ -142,7 +145,7 @@ class TestGetProxyUrl:
         env = {"http_proxy": "http://last-resort:3128"}
 
         # Act
-        result = _get_proxy_url(env)
+        result = parse_proxy_url(env)
 
         # Assert
         assert result == "http://last-resort:3128"
@@ -153,7 +156,7 @@ class TestGetProxyUrl:
         Pre-conditions:
             - env has HTTPS_PROXY="" and https_proxy="http://lower:3128".
         Steps:
-            1. Call _get_proxy_url with that env.
+            1. Call parse_proxy_url with that env.
         Expected results:
             - The lowercase https_proxy value is returned.
         """
@@ -161,36 +164,14 @@ class TestGetProxyUrl:
         env = {"HTTPS_PROXY": "", "https_proxy": "http://lower:3128"}
 
         # Act
-        result = _get_proxy_url(env)
+        result = parse_proxy_url(env)
 
         # Assert
         assert result == "http://lower:3128"
 
-    def test_defaults_to_os_environ(self, monkeypatch):
-        """With no argument, _get_proxy_url reads os.environ.
-
-        Pre-conditions:
-            - All proxy variables are cleared from os.environ.
-            - HTTPS_PROXY=http://from-environ:3128 is set via monkeypatch.
-        Steps:
-            1. Call _get_proxy_url() without arguments.
-        Expected results:
-            - "http://from-environ:3128" is returned.
-        """
-        # Arrange
-        for var in _ALL_PROXY_VARS:
-            monkeypatch.delenv(var, raising=False)
-        monkeypatch.setenv("HTTPS_PROXY", "http://from-environ:3128")
-
-        # Act
-        result = _get_proxy_url()
-
-        # Assert
-        assert result == "http://from-environ:3128"
-
 
 # ─────────────────────────────────────────────
-# _env_flag
+# parse_bool_flag
 # ─────────────────────────────────────────────
 
 
@@ -201,7 +182,7 @@ class TestEnvFlag:
         Pre-conditions:
             - The env mapping is empty.
         Steps:
-            1. Call _env_flag("AUTO_PROXY", {}).
+            1. Call parse_bool_flag(None).
         Expected results:
             - False is returned.
         """
@@ -209,7 +190,7 @@ class TestEnvFlag:
         env = {}
 
         # Act
-        result = _env_flag("AUTO_PROXY", env)
+        result = parse_bool_flag(env.get("AUTO_PROXY"))
 
         # Assert
         assert result is False
@@ -221,7 +202,7 @@ class TestEnvFlag:
             - Candidate values: "1", "true", "True", "TRUE", "yes", "Yes",
               "on", "ON".
         Steps:
-            1. Call _env_flag("AUTO_PROXY", ...) once per candidate value.
+            1. Call parse_bool_flag("AUTO_PROXY", ...) once per candidate value.
         Expected results:
             - Every call returns True.
         """
@@ -229,7 +210,7 @@ class TestEnvFlag:
         values = ("1", "true", "True", "TRUE", "yes", "Yes", "on", "ON")
 
         # Act
-        results = [_env_flag("AUTO_PROXY", {"AUTO_PROXY": value}) for value in values]
+        results = [parse_bool_flag(value) for value in values]
 
         # Assert
         for result in results:
@@ -241,7 +222,7 @@ class TestEnvFlag:
         Pre-conditions:
             - Candidate values: "0", "false", "no", "off", "nope", "".
         Steps:
-            1. Call _env_flag("AUTO_PROXY", ...) once per candidate value.
+            1. Call parse_bool_flag("AUTO_PROXY", ...) once per candidate value.
         Expected results:
             - Every call returns False.
         """
@@ -249,7 +230,7 @@ class TestEnvFlag:
         values = ("0", "false", "no", "off", "nope", "")
 
         # Act
-        results = [_env_flag("AUTO_PROXY", {"AUTO_PROXY": value}) for value in values]
+        results = [parse_bool_flag(value) for value in values]
 
         # Assert
         for result in results:
@@ -261,7 +242,7 @@ class TestEnvFlag:
         Pre-conditions:
             - AUTO_PROXY is "  true  ".
         Steps:
-            1. Call _env_flag("AUTO_PROXY", env).
+            1. Call parse_bool_flag(env["AUTO_PROXY"]).
         Expected results:
             - True is returned.
         """
@@ -269,33 +250,14 @@ class TestEnvFlag:
         env = {"AUTO_PROXY": "  true  "}
 
         # Act
-        result = _env_flag("AUTO_PROXY", env)
-
-        # Assert
-        assert result is True
-
-    def test_defaults_to_os_environ(self, monkeypatch):
-        """With no env argument, _env_flag reads os.environ.
-
-        Pre-conditions:
-            - AUTO_PROXY=true is set in os.environ via monkeypatch.
-        Steps:
-            1. Call _env_flag("AUTO_PROXY") without an env mapping.
-        Expected results:
-            - True is returned.
-        """
-        # Arrange
-        monkeypatch.setenv("AUTO_PROXY", "true")
-
-        # Act
-        result = _env_flag("AUTO_PROXY")
+        result = parse_bool_flag(env["AUTO_PROXY"])
 
         # Assert
         assert result is True
 
 
 # ─────────────────────────────────────────────
-# _parse_no_proxy
+# parse_no_proxy
 # ─────────────────────────────────────────────
 
 
@@ -306,14 +268,14 @@ class TestParseNoProxy:
         Pre-conditions:
             - The NO_PROXY value is None.
         Steps:
-            1. Call _parse_no_proxy(None).
+            1. Call parse_no_proxy(None).
         Expected results:
             - [] is returned.
         """
         # Arrange: nothing to set up.
 
         # Act
-        result = _parse_no_proxy(None)
+        result = parse_no_proxy(None)
 
         # Assert
         assert result == []
@@ -324,14 +286,14 @@ class TestParseNoProxy:
         Pre-conditions:
             - The NO_PROXY value is "".
         Steps:
-            1. Call _parse_no_proxy("").
+            1. Call parse_no_proxy("").
         Expected results:
             - [] is returned.
         """
         # Arrange: nothing to set up.
 
         # Act
-        result = _parse_no_proxy("")
+        result = parse_no_proxy("")
 
         # Assert
         assert result == []
@@ -342,14 +304,14 @@ class TestParseNoProxy:
         Pre-conditions:
             - The NO_PROXY value is "example.com".
         Steps:
-            1. Call _parse_no_proxy("example.com").
+            1. Call parse_no_proxy("example.com").
         Expected results:
             - ["example.com"] is returned.
         """
         # Arrange: nothing to set up.
 
         # Act
-        result = _parse_no_proxy("example.com")
+        result = parse_no_proxy("example.com")
 
         # Assert
         assert result == ["example.com"]
@@ -360,14 +322,14 @@ class TestParseNoProxy:
         Pre-conditions:
             - The NO_PROXY value is "foo.com,bar.com".
         Steps:
-            1. Call _parse_no_proxy("foo.com,bar.com").
+            1. Call parse_no_proxy("foo.com,bar.com").
         Expected results:
             - ["foo.com", "bar.com"] is returned.
         """
         # Arrange: nothing to set up.
 
         # Act
-        result = _parse_no_proxy("foo.com,bar.com")
+        result = parse_no_proxy("foo.com,bar.com")
 
         # Assert
         assert result == ["foo.com", "bar.com"]
@@ -378,14 +340,14 @@ class TestParseNoProxy:
         Pre-conditions:
             - The NO_PROXY value is " foo.com , bar.com ".
         Steps:
-            1. Call _parse_no_proxy with that value.
+            1. Call parse_no_proxy with that value.
         Expected results:
             - ["foo.com", "bar.com"] is returned.
         """
         # Arrange: nothing to set up.
 
         # Act
-        result = _parse_no_proxy(" foo.com , bar.com ")
+        result = parse_no_proxy(" foo.com , bar.com ")
 
         # Assert
         assert result == ["foo.com", "bar.com"]
@@ -396,14 +358,14 @@ class TestParseNoProxy:
         Pre-conditions:
             - The NO_PROXY value is "Example.COM".
         Steps:
-            1. Call _parse_no_proxy("Example.COM").
+            1. Call parse_no_proxy("Example.COM").
         Expected results:
             - ["example.com"] is returned.
         """
         # Arrange: nothing to set up.
 
         # Act
-        result = _parse_no_proxy("Example.COM")
+        result = parse_no_proxy("Example.COM")
 
         # Assert
         assert result == ["example.com"]
@@ -414,14 +376,14 @@ class TestParseNoProxy:
         Pre-conditions:
             - The NO_PROXY value is ".example.com".
         Steps:
-            1. Call _parse_no_proxy(".example.com").
+            1. Call parse_no_proxy(".example.com").
         Expected results:
             - ["example.com"] is returned.
         """
         # Arrange: nothing to set up.
 
         # Act
-        result = _parse_no_proxy(".example.com")
+        result = parse_no_proxy(".example.com")
 
         # Assert
         assert result == ["example.com"]
@@ -432,14 +394,14 @@ class TestParseNoProxy:
         Pre-conditions:
             - The NO_PROXY value is "*".
         Steps:
-            1. Call _parse_no_proxy("*").
+            1. Call parse_no_proxy("*").
         Expected results:
             - ["*"] is returned.
         """
         # Arrange: nothing to set up.
 
         # Act
-        result = _parse_no_proxy("*")
+        result = parse_no_proxy("*")
 
         # Assert
         assert result == ["*"]
@@ -450,21 +412,21 @@ class TestParseNoProxy:
         Pre-conditions:
             - The NO_PROXY value is "foo.com,,bar.com," (double and trailing comma).
         Steps:
-            1. Call _parse_no_proxy with that value.
+            1. Call parse_no_proxy with that value.
         Expected results:
             - ["foo.com", "bar.com"] is returned.
         """
         # Arrange: nothing to set up.
 
         # Act
-        result = _parse_no_proxy("foo.com,,bar.com,")
+        result = parse_no_proxy("foo.com,,bar.com,")
 
         # Assert
         assert result == ["foo.com", "bar.com"]
 
 
 # ─────────────────────────────────────────────
-# _hostname_bypasses_proxy
+# hostname_bypasses_proxy
 # ─────────────────────────────────────────────
 
 
@@ -475,14 +437,14 @@ class TestHostnameBypassesProxy:
         Pre-conditions:
             - The no_proxy list is empty.
         Steps:
-            1. Call _hostname_bypasses_proxy("example.com", []).
+            1. Call hostname_bypasses_proxy("example.com", []).
         Expected results:
             - False is returned.
         """
         # Arrange: nothing to set up.
 
         # Act
-        result = _hostname_bypasses_proxy("example.com", [])
+        result = hostname_bypasses_proxy("example.com", [])
 
         # Assert
         assert result is False
@@ -493,7 +455,7 @@ class TestHostnameBypassesProxy:
         Pre-conditions:
             - no_proxy is ["example.com"].
         Steps:
-            1. Call _hostname_bypasses_proxy("example.com", no_proxy).
+            1. Call hostname_bypasses_proxy("example.com", no_proxy).
         Expected results:
             - True is returned.
         """
@@ -501,7 +463,7 @@ class TestHostnameBypassesProxy:
         no_proxy = ["example.com"]
 
         # Act
-        result = _hostname_bypasses_proxy("example.com", no_proxy)
+        result = hostname_bypasses_proxy("example.com", no_proxy)
 
         # Assert
         assert result is True
@@ -512,7 +474,7 @@ class TestHostnameBypassesProxy:
         Pre-conditions:
             - no_proxy is ["example.com"].
         Steps:
-            1. Call _hostname_bypasses_proxy("www.example.com", no_proxy).
+            1. Call hostname_bypasses_proxy("www.example.com", no_proxy).
         Expected results:
             - True is returned.
         """
@@ -520,7 +482,7 @@ class TestHostnameBypassesProxy:
         no_proxy = ["example.com"]
 
         # Act
-        result = _hostname_bypasses_proxy("www.example.com", no_proxy)
+        result = hostname_bypasses_proxy("www.example.com", no_proxy)
 
         # Assert
         assert result is True
@@ -531,7 +493,7 @@ class TestHostnameBypassesProxy:
         Pre-conditions:
             - no_proxy is ["example.com"].
         Steps:
-            1. Call _hostname_bypasses_proxy("other.com", no_proxy).
+            1. Call hostname_bypasses_proxy("other.com", no_proxy).
         Expected results:
             - False is returned.
         """
@@ -539,7 +501,7 @@ class TestHostnameBypassesProxy:
         no_proxy = ["example.com"]
 
         # Act
-        result = _hostname_bypasses_proxy("other.com", no_proxy)
+        result = hostname_bypasses_proxy("other.com", no_proxy)
 
         # Assert
         assert result is False
@@ -550,7 +512,7 @@ class TestHostnameBypassesProxy:
         Pre-conditions:
             - no_proxy is ["example.com"].
         Steps:
-            1. Call _hostname_bypasses_proxy("notexample.com", no_proxy).
+            1. Call hostname_bypasses_proxy("notexample.com", no_proxy).
         Expected results:
             - False is returned.
         """
@@ -558,7 +520,7 @@ class TestHostnameBypassesProxy:
         no_proxy = ["example.com"]
 
         # Act
-        result = _hostname_bypasses_proxy("notexample.com", no_proxy)
+        result = hostname_bypasses_proxy("notexample.com", no_proxy)
 
         # Assert
         assert result is False
@@ -569,7 +531,7 @@ class TestHostnameBypassesProxy:
         Pre-conditions:
             - no_proxy is ["example.com"].
         Steps:
-            1. Call _hostname_bypasses_proxy("WWW.EXAMPLE.COM", no_proxy).
+            1. Call hostname_bypasses_proxy("WWW.EXAMPLE.COM", no_proxy).
         Expected results:
             - True is returned.
         """
@@ -577,7 +539,7 @@ class TestHostnameBypassesProxy:
         no_proxy = ["example.com"]
 
         # Act
-        result = _hostname_bypasses_proxy("WWW.EXAMPLE.COM", no_proxy)
+        result = hostname_bypasses_proxy("WWW.EXAMPLE.COM", no_proxy)
 
         # Assert
         assert result is True
@@ -588,7 +550,7 @@ class TestHostnameBypassesProxy:
         Pre-conditions:
             - no_proxy is ["*"].
         Steps:
-            1. Call _hostname_bypasses_proxy("anything.at.all", no_proxy).
+            1. Call hostname_bypasses_proxy("anything.at.all", no_proxy).
         Expected results:
             - True is returned.
         """
@@ -596,7 +558,7 @@ class TestHostnameBypassesProxy:
         no_proxy = ["*"]
 
         # Act
-        result = _hostname_bypasses_proxy("anything.at.all", no_proxy)
+        result = hostname_bypasses_proxy("anything.at.all", no_proxy)
 
         # Assert
         assert result is True
@@ -607,8 +569,8 @@ class TestHostnameBypassesProxy:
         Pre-conditions:
             - no_proxy is ["foo.com", "bar.com"].
         Steps:
-            1. Call _hostname_bypasses_proxy for "bar.com".
-            2. Call _hostname_bypasses_proxy for "baz.com".
+            1. Call hostname_bypasses_proxy for "bar.com".
+            2. Call hostname_bypasses_proxy for "baz.com".
         Expected results:
             - "bar.com" returns True.
             - "baz.com" returns False.
@@ -617,8 +579,8 @@ class TestHostnameBypassesProxy:
         no_proxy = ["foo.com", "bar.com"]
 
         # Act
-        matching = _hostname_bypasses_proxy("bar.com", no_proxy)
-        non_matching = _hostname_bypasses_proxy("baz.com", no_proxy)
+        matching = hostname_bypasses_proxy("bar.com", no_proxy)
+        non_matching = hostname_bypasses_proxy("baz.com", no_proxy)
 
         # Assert
         assert matching is True
@@ -885,7 +847,7 @@ class TestOpenUpstreamConnection:
         """With no proxy configured, the connection goes straight to the target.
 
         Pre-conditions:
-            - proxy_config.PROXY_URL is None (restored afterwards).
+            - config.proxy_url is None.
             - asyncio.open_connection is mocked to raise ConnectionRefusedError.
         Steps:
             1. Call open_upstream_connection("example.com", 443), swallowing
@@ -895,23 +857,19 @@ class TestOpenUpstreamConnection:
         """
 
         async def _test():
-            original_proxy_url = proxy_config.PROXY_URL
-            try:
-                # Arrange
-                proxy_config.PROXY_URL = None
-                mock_open = AsyncMock(
-                    side_effect=ConnectionRefusedError("no server in test")
-                )
-                with patch("asyncio.open_connection", mock_open):
-                    # Act
-                    try:
-                        await open_upstream_connection("example.com", 443)
-                    except ConnectionRefusedError:
-                        pass
-                # Assert
-                mock_open.assert_called_once_with("example.com", 443)
-            finally:
-                proxy_config.PROXY_URL = original_proxy_url
+            # Arrange
+            config = make_config(proxy_url=None)
+            mock_open = AsyncMock(
+                side_effect=ConnectionRefusedError("no server in test")
+            )
+            with patch("asyncio.open_connection", mock_open):
+                # Act
+                try:
+                    await open_upstream_connection(config, "example.com", 443)
+                except ConnectionRefusedError:
+                    pass
+            # Assert
+            mock_open.assert_called_once_with("example.com", 443)
 
         asyncio.run(_test())
 
@@ -920,7 +878,7 @@ class TestOpenUpstreamConnection:
 
         Pre-conditions:
             - PROXY_URL is "http://proxy:3128" and NO_PROXY is ["example.com"]
-              (both restored afterwards).
+             .
             - asyncio.open_connection is mocked to raise ConnectionRefusedError.
         Steps:
             1. Call open_upstream_connection("example.com", 443), swallowing
@@ -931,28 +889,21 @@ class TestOpenUpstreamConnection:
         """
 
         async def _test():
-            original_proxy_url, original_no_proxy = (
-                proxy_config.PROXY_URL,
-                proxy_config.NO_PROXY,
+            # Arrange
+            config = make_config(
+                proxy_url="http://proxy:3128", no_proxy=["example.com"]
             )
-            try:
-                # Arrange
-                proxy_config.PROXY_URL = "http://proxy:3128"
-                proxy_config.NO_PROXY = ["example.com"]
-                mock_open = AsyncMock(
-                    side_effect=ConnectionRefusedError("no server in test")
-                )
-                with patch("asyncio.open_connection", mock_open):
-                    # Act
-                    try:
-                        await open_upstream_connection("example.com", 443)
-                    except ConnectionRefusedError:
-                        pass
-                # Assert
-                mock_open.assert_called_once_with("example.com", 443)
-            finally:
-                proxy_config.PROXY_URL = original_proxy_url
-                proxy_config.NO_PROXY = original_no_proxy
+            mock_open = AsyncMock(
+                side_effect=ConnectionRefusedError("no server in test")
+            )
+            with patch("asyncio.open_connection", mock_open):
+                # Act
+                try:
+                    await open_upstream_connection(config, "example.com", 443)
+                except ConnectionRefusedError:
+                    pass
+            # Assert
+            mock_open.assert_called_once_with("example.com", 443)
 
         asyncio.run(_test())
 
@@ -960,8 +911,7 @@ class TestOpenUpstreamConnection:
         """With a proxy configured and no bypass, the proxy is dialled.
 
         Pre-conditions:
-            - PROXY_URL is "http://proxy:3128" and NO_PROXY is empty (both
-              restored afterwards).
+            - PROXY_URL is "http://proxy:3128" and NO_PROXY is empty .
             - asyncio.open_connection is mocked to return a fake pair with a
               200 reply.
         Steps:
@@ -971,26 +921,17 @@ class TestOpenUpstreamConnection:
         """
 
         async def _test():
-            original_proxy_url, original_no_proxy = (
-                proxy_config.PROXY_URL,
-                proxy_config.NO_PROXY,
+            # Arrange
+            config = make_config(proxy_url="http://proxy:3128", no_proxy=[])
+            reader, writer = _fake_proxy_pair(
+                b"HTTP/1.1 200 Connection established\r\n\r\n"
             )
-            try:
-                # Arrange
-                proxy_config.PROXY_URL = "http://proxy:3128"
-                proxy_config.NO_PROXY = []
-                reader, writer = _fake_proxy_pair(
-                    b"HTTP/1.1 200 Connection established\r\n\r\n"
-                )
-                mock_open = AsyncMock(return_value=(reader, writer))
-                with patch("asyncio.open_connection", mock_open):
-                    # Act
-                    await open_upstream_connection("example.com", 443)
-                # Assert
-                mock_open.assert_called_once_with("proxy", 3128)
-            finally:
-                proxy_config.PROXY_URL = original_proxy_url
-                proxy_config.NO_PROXY = original_no_proxy
+            mock_open = AsyncMock(return_value=(reader, writer))
+            with patch("asyncio.open_connection", mock_open):
+                # Act
+                await open_upstream_connection(config, "example.com", 443)
+            # Assert
+            mock_open.assert_called_once_with("proxy", 3128)
 
         asyncio.run(_test())
 
@@ -998,8 +939,7 @@ class TestOpenUpstreamConnection:
         """A proxy refusal (403) surfaces as ConnectionError.
 
         Pre-conditions:
-            - PROXY_URL is "http://proxy:3128" and NO_PROXY is empty (both
-              restored afterwards).
+            - PROXY_URL is "http://proxy:3128" and NO_PROXY is empty .
             - asyncio.open_connection returns a fake pair replying 403 Forbidden.
         Steps:
             1. Call open_upstream_connection("example.com", 443).
@@ -1008,27 +948,18 @@ class TestOpenUpstreamConnection:
         """
 
         async def _test():
-            original_proxy_url, original_no_proxy = (
-                proxy_config.PROXY_URL,
-                proxy_config.NO_PROXY,
-            )
-            try:
-                # Arrange
-                proxy_config.PROXY_URL = "http://proxy:3128"
-                proxy_config.NO_PROXY = []
-                reader, writer = _fake_proxy_pair(b"HTTP/1.1 403 Forbidden\r\n\r\n")
-                with patch(
-                    "asyncio.open_connection", AsyncMock(return_value=(reader, writer))
-                ):
-                    # Act / Assert
-                    try:
-                        await open_upstream_connection("example.com", 443)
-                        assert False, "expected ConnectionError"
-                    except ConnectionError:
-                        pass
-            finally:
-                proxy_config.PROXY_URL = original_proxy_url
-                proxy_config.NO_PROXY = original_no_proxy
+            # Arrange
+            config = make_config(proxy_url="http://proxy:3128", no_proxy=[])
+            reader, writer = _fake_proxy_pair(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            with patch(
+                "asyncio.open_connection", AsyncMock(return_value=(reader, writer))
+            ):
+                # Act / Assert
+                try:
+                    await open_upstream_connection(config, "example.com", 443)
+                    assert False, "expected ConnectionError"
+                except ConnectionError:
+                    pass
 
         asyncio.run(_test())
 
@@ -1037,7 +968,7 @@ class TestOpenUpstreamConnection:
 
         Pre-conditions:
             - PROXY_URL is "http://proxy:3128", NO_PROXY is empty, AUTO_PROXY
-              is True (all restored afterwards).
+              is True.
             - asyncio.open_connection raises socket.gaierror for host "proxy"
               and returns a fake pair for any other host.
         Steps:
@@ -1048,32 +979,22 @@ class TestOpenUpstreamConnection:
         """
 
         async def _test():
-            original_proxy_url, original_no_proxy, original_auto_proxy = (
-                proxy_config.PROXY_URL,
-                proxy_config.NO_PROXY,
-                proxy_config.AUTO_PROXY,
+            # Arrange
+            config = make_config(
+                proxy_url="http://proxy:3128", no_proxy=[], auto_proxy=True
             )
-            try:
-                # Arrange
-                proxy_config.PROXY_URL = "http://proxy:3128"
-                proxy_config.NO_PROXY = []
-                proxy_config.AUTO_PROXY = True
 
-                async def fake_open_connection(host, port):
-                    if host == "proxy":
-                        raise socket.gaierror("Name or service not known")
-                    return _fake_proxy_pair()
+            async def fake_open_connection(host, port):
+                if host == "proxy":
+                    raise socket.gaierror("Name or service not known")
+                return _fake_proxy_pair()
 
-                mock_open = AsyncMock(side_effect=fake_open_connection)
-                with patch("asyncio.open_connection", mock_open):
-                    # Act
-                    await open_upstream_connection("example.com", 443)
-                # Assert
-                mock_open.assert_called_with("example.com", 443)
-            finally:
-                proxy_config.PROXY_URL = original_proxy_url
-                proxy_config.NO_PROXY = original_no_proxy
-                proxy_config.AUTO_PROXY = original_auto_proxy
+            mock_open = AsyncMock(side_effect=fake_open_connection)
+            with patch("asyncio.open_connection", mock_open):
+                # Act
+                await open_upstream_connection(config, "example.com", 443)
+            # Assert
+            mock_open.assert_called_with("example.com", 443)
 
         asyncio.run(_test())
 
@@ -1082,7 +1003,7 @@ class TestOpenUpstreamConnection:
 
         Pre-conditions:
             - PROXY_URL is "http://proxy:3128", NO_PROXY is empty, AUTO_PROXY
-              is False (all restored afterwards).
+              is False.
             - asyncio.open_connection raises socket.gaierror.
         Steps:
             1. Call open_upstream_connection("example.com", 443).
@@ -1091,30 +1012,20 @@ class TestOpenUpstreamConnection:
         """
 
         async def _test():
-            original_proxy_url, original_no_proxy, original_auto_proxy = (
-                proxy_config.PROXY_URL,
-                proxy_config.NO_PROXY,
-                proxy_config.AUTO_PROXY,
+            # Arrange
+            config = make_config(
+                proxy_url="http://proxy:3128", no_proxy=[], auto_proxy=False
             )
-            try:
-                # Arrange
-                proxy_config.PROXY_URL = "http://proxy:3128"
-                proxy_config.NO_PROXY = []
-                proxy_config.AUTO_PROXY = False
-                mock_open = AsyncMock(
-                    side_effect=socket.gaierror("Name or service not known")
-                )
-                with patch("asyncio.open_connection", mock_open):
-                    # Act / Assert
-                    try:
-                        await open_upstream_connection("example.com", 443)
-                        assert False, "expected socket.gaierror"
-                    except socket.gaierror:
-                        pass
-            finally:
-                proxy_config.PROXY_URL = original_proxy_url
-                proxy_config.NO_PROXY = original_no_proxy
-                proxy_config.AUTO_PROXY = original_auto_proxy
+            mock_open = AsyncMock(
+                side_effect=socket.gaierror("Name or service not known")
+            )
+            with patch("asyncio.open_connection", mock_open):
+                # Act / Assert
+                try:
+                    await open_upstream_connection(config, "example.com", 443)
+                    assert False, "expected socket.gaierror"
+                except socket.gaierror:
+                    pass
 
         asyncio.run(_test())
 
@@ -1123,7 +1034,7 @@ class TestOpenUpstreamConnection:
 
         Pre-conditions:
             - PROXY_URL is "http://proxy:3128", NO_PROXY is empty, AUTO_PROXY
-              is True (all restored afterwards).
+              is True.
             - asyncio.open_connection raises ConnectionRefusedError.
         Steps:
             1. Call open_upstream_connection("example.com", 443).
@@ -1132,30 +1043,20 @@ class TestOpenUpstreamConnection:
         """
 
         async def _test():
-            original_proxy_url, original_no_proxy, original_auto_proxy = (
-                proxy_config.PROXY_URL,
-                proxy_config.NO_PROXY,
-                proxy_config.AUTO_PROXY,
+            # Arrange
+            config = make_config(
+                proxy_url="http://proxy:3128", no_proxy=[], auto_proxy=True
             )
-            try:
-                # Arrange
-                proxy_config.PROXY_URL = "http://proxy:3128"
-                proxy_config.NO_PROXY = []
-                proxy_config.AUTO_PROXY = True
-                mock_open = AsyncMock(
-                    side_effect=ConnectionRefusedError("no server in test")
-                )
-                with patch("asyncio.open_connection", mock_open):
-                    # Act / Assert
-                    try:
-                        await open_upstream_connection("example.com", 443)
-                        assert False, "expected ConnectionRefusedError"
-                    except ConnectionRefusedError:
-                        pass
-            finally:
-                proxy_config.PROXY_URL = original_proxy_url
-                proxy_config.NO_PROXY = original_no_proxy
-                proxy_config.AUTO_PROXY = original_auto_proxy
+            mock_open = AsyncMock(
+                side_effect=ConnectionRefusedError("no server in test")
+            )
+            with patch("asyncio.open_connection", mock_open):
+                # Act / Assert
+                try:
+                    await open_upstream_connection(config, "example.com", 443)
+                    assert False, "expected ConnectionRefusedError"
+                except ConnectionRefusedError:
+                    pass
 
         asyncio.run(_test())
 
@@ -1164,7 +1065,7 @@ class TestOpenUpstreamConnection:
 
         Pre-conditions:
             - PROXY_URL is "http://proxy:3128", NO_PROXY is empty, AUTO_PROXY
-              is True (all restored afterwards).
+              is True.
             - _proxy_unresolvable_until is 100 seconds in the future.
             - asyncio.open_connection returns a fake pair.
         Steps:
@@ -1174,28 +1075,18 @@ class TestOpenUpstreamConnection:
         """
 
         async def _test():
-            original_proxy_url, original_no_proxy, original_auto_proxy = (
-                proxy_config.PROXY_URL,
-                proxy_config.NO_PROXY,
-                proxy_config.AUTO_PROXY,
+            # Arrange
+            config = make_config(
+                proxy_url="http://proxy:3128", no_proxy=[], auto_proxy=True
             )
-            try:
-                # Arrange
-                proxy_config.PROXY_URL = "http://proxy:3128"
-                proxy_config.NO_PROXY = []
-                proxy_config.AUTO_PROXY = True
-                proxy_config._proxy_unresolvable_until = time.monotonic() + 100
+            proxy_config._proxy_unresolvable_until = time.monotonic() + 100
 
-                mock_open = AsyncMock(return_value=_fake_proxy_pair())
-                with patch("asyncio.open_connection", mock_open):
-                    # Act
-                    await open_upstream_connection("example.com", 443)
-                # Assert
-                mock_open.assert_called_once_with("example.com", 443)
-            finally:
-                proxy_config.PROXY_URL = original_proxy_url
-                proxy_config.NO_PROXY = original_no_proxy
-                proxy_config.AUTO_PROXY = original_auto_proxy
+            mock_open = AsyncMock(return_value=_fake_proxy_pair())
+            with patch("asyncio.open_connection", mock_open):
+                # Act
+                await open_upstream_connection(config, "example.com", 443)
+            # Assert
+            mock_open.assert_called_once_with("example.com", 443)
 
         asyncio.run(_test())
 
@@ -1204,7 +1095,7 @@ class TestOpenUpstreamConnection:
 
         Pre-conditions:
             - PROXY_URL is "http://proxy:3128", NO_PROXY is empty, AUTO_PROXY
-              is True (all restored afterwards).
+              is True.
             - _proxy_unresolvable_until is 0.0 (expired; set by the autouse
               fixture).
             - asyncio.open_connection returns a fake pair with a 200 reply.
@@ -1215,31 +1106,21 @@ class TestOpenUpstreamConnection:
         """
 
         async def _test():
-            original_proxy_url, original_no_proxy, original_auto_proxy = (
-                proxy_config.PROXY_URL,
-                proxy_config.NO_PROXY,
-                proxy_config.AUTO_PROXY,
+            # Arrange
+            config = make_config(
+                proxy_url="http://proxy:3128", no_proxy=[], auto_proxy=True
             )
-            try:
-                # Arrange
-                proxy_config.PROXY_URL = "http://proxy:3128"
-                proxy_config.NO_PROXY = []
-                proxy_config.AUTO_PROXY = True
-                # _proxy_unresolvable_until is 0.0 via the autouse fixture, i.e. already expired.
+            # _proxy_unresolvable_until is 0.0 via the autouse fixture, i.e. already expired.
 
-                reader, writer = _fake_proxy_pair(
-                    b"HTTP/1.1 200 Connection established\r\n\r\n"
-                )
-                mock_open = AsyncMock(return_value=(reader, writer))
-                with patch("asyncio.open_connection", mock_open):
-                    # Act
-                    await open_upstream_connection("example.com", 443)
-                # Assert
-                mock_open.assert_called_once_with("proxy", 3128)
-            finally:
-                proxy_config.PROXY_URL = original_proxy_url
-                proxy_config.NO_PROXY = original_no_proxy
-                proxy_config.AUTO_PROXY = original_auto_proxy
+            reader, writer = _fake_proxy_pair(
+                b"HTTP/1.1 200 Connection established\r\n\r\n"
+            )
+            mock_open = AsyncMock(return_value=(reader, writer))
+            with patch("asyncio.open_connection", mock_open):
+                # Act
+                await open_upstream_connection(config, "example.com", 443)
+            # Assert
+            mock_open.assert_called_once_with("proxy", 3128)
 
         asyncio.run(_test())
 
@@ -1248,7 +1129,7 @@ class TestOpenUpstreamConnection:
 
         Pre-conditions:
             - PROXY_URL is "http://proxy:3128", NO_PROXY is empty, AUTO_PROXY
-              is True (all restored afterwards).
+              is True.
             - asyncio.open_connection raises socket.gaierror for host "proxy"
               and returns a fake pair otherwise.
         Steps:
@@ -1256,42 +1137,30 @@ class TestOpenUpstreamConnection:
             2. Call open_upstream_connection("example.com", 443).
         Expected results:
             - _proxy_unresolvable_until is within 1 second of
-              (start time + AUTO_PROXY_RECHECK_SECONDS).
+              (start time + config.auto_proxy_recheck_seconds).
         """
 
         async def _test():
-            original_proxy_url, original_no_proxy, original_auto_proxy = (
-                proxy_config.PROXY_URL,
-                proxy_config.NO_PROXY,
-                proxy_config.AUTO_PROXY,
+            # Arrange
+            config = make_config(
+                proxy_url="http://proxy:3128", no_proxy=[], auto_proxy=True
             )
-            try:
-                # Arrange
-                proxy_config.PROXY_URL = "http://proxy:3128"
-                proxy_config.NO_PROXY = []
-                proxy_config.AUTO_PROXY = True
 
-                async def fake_open_connection(host, port):
-                    if host == "proxy":
-                        raise socket.gaierror("Name or service not known")
-                    return _fake_proxy_pair()
+            async def fake_open_connection(host, port):
+                if host == "proxy":
+                    raise socket.gaierror("Name or service not known")
+                return _fake_proxy_pair()
 
-                mock_open = AsyncMock(side_effect=fake_open_connection)
-                before = time.monotonic()
-                with patch("asyncio.open_connection", mock_open):
-                    # Act
-                    await open_upstream_connection("example.com", 443)
-                # Assert
-                expected = before + proxy_config.AUTO_PROXY_RECHECK_SECONDS
-                assert (
-                    expected - 1
-                    <= proxy_config._proxy_unresolvable_until
-                    <= expected + 1
-                )
-            finally:
-                proxy_config.PROXY_URL = original_proxy_url
-                proxy_config.NO_PROXY = original_no_proxy
-                proxy_config.AUTO_PROXY = original_auto_proxy
+            mock_open = AsyncMock(side_effect=fake_open_connection)
+            before = time.monotonic()
+            with patch("asyncio.open_connection", mock_open):
+                # Act
+                await open_upstream_connection(config, "example.com", 443)
+            # Assert
+            expected = before + config.auto_proxy_recheck_seconds
+            assert (
+                expected - 1 <= proxy_config._proxy_unresolvable_until <= expected + 1
+            )
 
         asyncio.run(_test())
 
@@ -1306,76 +1175,64 @@ class TestProxyCacheValid:
         """The cache is never valid when AUTO_PROXY is disabled.
 
         Pre-conditions:
-            - AUTO_PROXY is False (restored afterwards).
+            - AUTO_PROXY is False.
             - _proxy_unresolvable_until is 100 seconds in the future.
         Steps:
-            1. Call _proxy_cache_valid().
+            1. Call _proxy_cache_valid(config).
         Expected results:
             - False is returned.
         """
-        original_auto_proxy = proxy_config.AUTO_PROXY
-        try:
-            # Arrange
-            proxy_config.AUTO_PROXY = False
-            proxy_config._proxy_unresolvable_until = time.monotonic() + 100
+        # Arrange
+        config = make_config(auto_proxy=False)
+        proxy_config._proxy_unresolvable_until = time.monotonic() + 100
 
-            # Act
-            result = _proxy_cache_valid()
+        # Act
+        result = _proxy_cache_valid(config)
 
-            # Assert
-            assert result is False
-        finally:
-            proxy_config.AUTO_PROXY = original_auto_proxy
+        # Assert
+        assert result is False
 
     def test_false_when_window_expired(self):
         """The cache is not valid once the window has passed.
 
         Pre-conditions:
-            - AUTO_PROXY is True (restored afterwards).
+            - AUTO_PROXY is True.
             - _proxy_unresolvable_until is 1 second in the past.
         Steps:
-            1. Call _proxy_cache_valid().
+            1. Call _proxy_cache_valid(config).
         Expected results:
             - False is returned.
         """
-        original_auto_proxy = proxy_config.AUTO_PROXY
-        try:
-            # Arrange
-            proxy_config.AUTO_PROXY = True
-            proxy_config._proxy_unresolvable_until = time.monotonic() - 1
+        # Arrange
+        config = make_config(auto_proxy=True)
+        proxy_config._proxy_unresolvable_until = time.monotonic() - 1
 
-            # Act
-            result = _proxy_cache_valid()
+        # Act
+        result = _proxy_cache_valid(config)
 
-            # Assert
-            assert result is False
-        finally:
-            proxy_config.AUTO_PROXY = original_auto_proxy
+        # Assert
+        assert result is False
 
     def test_true_when_auto_proxy_enabled_and_window_active(self):
         """The cache is valid when AUTO_PROXY is on and the window is active.
 
         Pre-conditions:
-            - AUTO_PROXY is True (restored afterwards).
+            - AUTO_PROXY is True.
             - _proxy_unresolvable_until is 100 seconds in the future.
         Steps:
-            1. Call _proxy_cache_valid().
+            1. Call _proxy_cache_valid(config).
         Expected results:
             - True is returned.
         """
-        original_auto_proxy = proxy_config.AUTO_PROXY
-        try:
-            # Arrange
-            proxy_config.AUTO_PROXY = True
-            proxy_config._proxy_unresolvable_until = time.monotonic() + 100
+        # Arrange
+        config = make_config(auto_proxy=True)
+        proxy_config._proxy_unresolvable_until = time.monotonic() + 100
 
-            # Act
-            result = _proxy_cache_valid()
+        # Act
+        result = _proxy_cache_valid(config)
 
-            # Assert
-            assert result is True
-        finally:
-            proxy_config.AUTO_PROXY = original_auto_proxy
+        # Assert
+        assert result is True
 
 
 class TestRecordProxyUnresolvable:
@@ -1389,18 +1246,19 @@ class TestRecordProxyUnresolvable:
             2. Call _record_proxy_unresolvable with a socket.gaierror.
         Expected results:
             - _proxy_unresolvable_until is within 1 second of
-              (start time + AUTO_PROXY_RECHECK_SECONDS).
+              (start time + config.auto_proxy_recheck_seconds).
         """
         # Arrange
+        config = make_config()
         before = time.monotonic()
 
         # Act
         _record_proxy_unresolvable(
-            "proxy", "example.com", socket.gaierror("Name or service not known")
+            config, "proxy", "example.com", socket.gaierror("Name or service not known")
         )
 
         # Assert
-        expected = before + proxy_config.AUTO_PROXY_RECHECK_SECONDS
+        expected = before + config.auto_proxy_recheck_seconds
         assert expected - 1 <= proxy_config._proxy_unresolvable_until <= expected + 1
 
 
@@ -1414,139 +1272,112 @@ class TestOpenUpstreamHttpConnection:
         """With no proxy configured, a direct HTTPConnection is made.
 
         Pre-conditions:
-            - PROXY_URL is None (restored afterwards).
+            - PROXY_URL is None.
             - http.client.HTTPConnection is patched with a MagicMock.
         Steps:
-            1. Call open_upstream_http_connection("example.com", 80, "/foo").
+            1. Call open_upstream_http_connection(config, "example.com", 80, "/foo").
         Expected results:
             - HTTPConnection was created once with ("example.com", 80, timeout=30).
             - The returned target is "/foo".
             - connect() was not called eagerly.
         """
-        original_proxy_url = proxy_config.PROXY_URL
-        try:
-            # Arrange
-            proxy_config.PROXY_URL = None
-            mock_cls = MagicMock()
-            with patch("http.client.HTTPConnection", mock_cls):
-                # Act
-                conn, target = open_upstream_http_connection("example.com", 80, "/foo")
-            # Assert
-            mock_cls.assert_called_once_with("example.com", 80, timeout=30)
-            assert target == "/foo"
-            conn.connect.assert_not_called()
-        finally:
-            proxy_config.PROXY_URL = original_proxy_url
+        # Arrange
+        config = make_config(proxy_url=None)
+        mock_cls = MagicMock()
+        with patch("http.client.HTTPConnection", mock_cls):
+            # Act
+            conn, target = open_upstream_http_connection(
+                config, "example.com", 80, "/foo"
+            )
+        # Assert
+        mock_cls.assert_called_once_with("example.com", 80, timeout=30)
+        assert target == "/foo"
+        conn.connect.assert_not_called()
 
     def test_connects_directly_when_hostname_bypassed(self):
         """A NO_PROXY hostname gets a direct HTTPConnection.
 
         Pre-conditions:
             - PROXY_URL is "http://proxy:3128" and NO_PROXY is ["example.com"]
-              (both restored afterwards).
+             .
             - http.client.HTTPConnection is patched with a MagicMock.
         Steps:
-            1. Call open_upstream_http_connection("example.com", 80, "/foo").
+            1. Call open_upstream_http_connection(config, "example.com", 80, "/foo").
         Expected results:
             - HTTPConnection was created once with ("example.com", 80, timeout=30).
             - The returned target is "/foo".
             - connect() was not called eagerly.
         """
-        original_proxy_url, original_no_proxy = (
-            proxy_config.PROXY_URL,
-            proxy_config.NO_PROXY,
-        )
-        try:
-            # Arrange
-            proxy_config.PROXY_URL = "http://proxy:3128"
-            proxy_config.NO_PROXY = ["example.com"]
-            mock_cls = MagicMock()
-            with patch("http.client.HTTPConnection", mock_cls):
-                # Act
-                conn, target = open_upstream_http_connection("example.com", 80, "/foo")
-            # Assert
-            mock_cls.assert_called_once_with("example.com", 80, timeout=30)
-            assert target == "/foo"
-            conn.connect.assert_not_called()
-        finally:
-            proxy_config.PROXY_URL = original_proxy_url
-            proxy_config.NO_PROXY = original_no_proxy
+        # Arrange
+        config = make_config(proxy_url="http://proxy:3128", no_proxy=["example.com"])
+        mock_cls = MagicMock()
+        with patch("http.client.HTTPConnection", mock_cls):
+            # Act
+            conn, target = open_upstream_http_connection(
+                config, "example.com", 80, "/foo"
+            )
+        # Assert
+        mock_cls.assert_called_once_with("example.com", 80, timeout=30)
+        assert target == "/foo"
+        conn.connect.assert_not_called()
 
     def test_proxied_absolute_uri_default_port(self):
         """Via a proxy, the request target is an absolute URI (default port omitted).
 
         Pre-conditions:
             - PROXY_URL is "http://proxy:3128", NO_PROXY is empty, AUTO_PROXY
-              is False (all restored afterwards).
+              is False.
             - http.client.HTTPConnection is patched with a MagicMock.
         Steps:
-            1. Call open_upstream_http_connection("example.com", 80, "/foo").
+            1. Call open_upstream_http_connection(config, "example.com", 80, "/foo").
         Expected results:
             - HTTPConnection was created once with ("proxy", 3128, timeout=30).
             - The returned target is "http://example.com/foo".
             - connect() was not called eagerly.
         """
-        original_proxy_url, original_no_proxy, original_auto_proxy = (
-            proxy_config.PROXY_URL,
-            proxy_config.NO_PROXY,
-            proxy_config.AUTO_PROXY,
+        # Arrange
+        config = make_config(
+            proxy_url="http://proxy:3128", no_proxy=[], auto_proxy=False
         )
-        try:
-            # Arrange
-            proxy_config.PROXY_URL = "http://proxy:3128"
-            proxy_config.NO_PROXY = []
-            proxy_config.AUTO_PROXY = False
-            mock_cls = MagicMock()
-            with patch("http.client.HTTPConnection", mock_cls):
-                # Act
-                conn, target = open_upstream_http_connection("example.com", 80, "/foo")
-            # Assert
-            mock_cls.assert_called_once_with("proxy", 3128, timeout=30)
-            assert target == "http://example.com/foo"
-            conn.connect.assert_not_called()
-        finally:
-            proxy_config.PROXY_URL = original_proxy_url
-            proxy_config.NO_PROXY = original_no_proxy
-            proxy_config.AUTO_PROXY = original_auto_proxy
+        mock_cls = MagicMock()
+        with patch("http.client.HTTPConnection", mock_cls):
+            # Act
+            conn, target = open_upstream_http_connection(
+                config, "example.com", 80, "/foo"
+            )
+        # Assert
+        mock_cls.assert_called_once_with("proxy", 3128, timeout=30)
+        assert target == "http://example.com/foo"
+        conn.connect.assert_not_called()
 
     def test_proxied_absolute_uri_nondefault_port(self):
         """Via a proxy, a non-default target port appears in the absolute URI.
 
         Pre-conditions:
             - PROXY_URL is "http://proxy:3128", NO_PROXY is empty, AUTO_PROXY
-              is False (all restored afterwards).
+              is False.
             - http.client.HTTPConnection is patched with a MagicMock.
         Steps:
-            1. Call open_upstream_http_connection("example.com", 8080, "/foo").
+            1. Call open_upstream_http_connection(config, "example.com", 8080, "/foo").
         Expected results:
             - HTTPConnection was created once with ("proxy", 3128, timeout=30).
             - The returned target is "http://example.com:8080/foo".
             - connect() was not called eagerly.
         """
-        original_proxy_url, original_no_proxy, original_auto_proxy = (
-            proxy_config.PROXY_URL,
-            proxy_config.NO_PROXY,
-            proxy_config.AUTO_PROXY,
+        # Arrange
+        config = make_config(
+            proxy_url="http://proxy:3128", no_proxy=[], auto_proxy=False
         )
-        try:
-            # Arrange
-            proxy_config.PROXY_URL = "http://proxy:3128"
-            proxy_config.NO_PROXY = []
-            proxy_config.AUTO_PROXY = False
-            mock_cls = MagicMock()
-            with patch("http.client.HTTPConnection", mock_cls):
-                # Act
-                conn, target = open_upstream_http_connection(
-                    "example.com", 8080, "/foo"
-                )
-            # Assert
-            mock_cls.assert_called_once_with("proxy", 3128, timeout=30)
-            assert target == "http://example.com:8080/foo"
-            conn.connect.assert_not_called()
-        finally:
-            proxy_config.PROXY_URL = original_proxy_url
-            proxy_config.NO_PROXY = original_no_proxy
-            proxy_config.AUTO_PROXY = original_auto_proxy
+        mock_cls = MagicMock()
+        with patch("http.client.HTTPConnection", mock_cls):
+            # Act
+            conn, target = open_upstream_http_connection(
+                config, "example.com", 8080, "/foo"
+            )
+        # Assert
+        mock_cls.assert_called_once_with("proxy", 3128, timeout=30)
+        assert target == "http://example.com:8080/foo"
+        conn.connect.assert_not_called()
 
     @pytest.mark.parametrize("path", ["@evil.com/x", ".evil.com/x", "?@evil.com/x", ""])
     def test_proxied_rejects_path_not_starting_with_slash(self, path):
@@ -1562,420 +1393,337 @@ class TestOpenUpstreamHttpConnection:
 
         Pre-conditions:
             - PROXY_URL is "http://proxy:3128", NO_PROXY is empty, AUTO_PROXY
-              is False (all restored afterwards).
+              is False.
             - http.client.HTTPConnection is patched with a MagicMock.
             - Parametrized over path: "@evil.com/x", ".evil.com/x",
               "?@evil.com/x" and "".
         Steps:
-            1. Call open_upstream_http_connection("example.com", 80, path).
+            1. Call open_upstream_http_connection(config, "example.com", 80, path).
         Expected results:
             - ValueError is raised for every parametrized path.
         """
-        original_proxy_url, original_no_proxy, original_auto_proxy = (
-            proxy_config.PROXY_URL,
-            proxy_config.NO_PROXY,
-            proxy_config.AUTO_PROXY,
+        # Arrange
+        config = make_config(
+            proxy_url="http://proxy:3128", no_proxy=[], auto_proxy=False
         )
-        try:
-            # Arrange
-            proxy_config.PROXY_URL = "http://proxy:3128"
-            proxy_config.NO_PROXY = []
-            proxy_config.AUTO_PROXY = False
-            with (
-                patch("http.client.HTTPConnection", MagicMock()),
-                pytest.raises(ValueError),
-            ):
-                # Act / Assert: pytest.raises asserts the ValueError.
-                open_upstream_http_connection("example.com", 80, path)
-        finally:
-            proxy_config.PROXY_URL = original_proxy_url
-            proxy_config.NO_PROXY = original_no_proxy
-            proxy_config.AUTO_PROXY = original_auto_proxy
+        with (
+            patch("http.client.HTTPConnection", MagicMock()),
+            pytest.raises(ValueError),
+        ):
+            # Act / Assert: pytest.raises asserts the ValueError.
+            open_upstream_http_connection(config, "example.com", 80, path)
 
     def test_auto_proxy_skips_proxy_when_recently_unresolvable(self):
         """With AUTO_PROXY on and an active window, the proxy is bypassed.
 
         Pre-conditions:
             - PROXY_URL is "http://proxy:3128", NO_PROXY is empty, AUTO_PROXY
-              is True (all restored afterwards).
+              is True.
             - _proxy_unresolvable_until is 100 seconds in the future.
             - http.client.HTTPConnection is patched with a MagicMock.
         Steps:
-            1. Call open_upstream_http_connection("example.com", 80, "/foo").
+            1. Call open_upstream_http_connection(config, "example.com", 80, "/foo").
         Expected results:
             - HTTPConnection was created once with ("example.com", 80, timeout=30).
             - The returned target is "/foo".
         """
-        original_proxy_url, original_no_proxy, original_auto_proxy = (
-            proxy_config.PROXY_URL,
-            proxy_config.NO_PROXY,
-            proxy_config.AUTO_PROXY,
+        # Arrange
+        config = make_config(
+            proxy_url="http://proxy:3128", no_proxy=[], auto_proxy=True
         )
-        try:
-            # Arrange
-            proxy_config.PROXY_URL = "http://proxy:3128"
-            proxy_config.NO_PROXY = []
-            proxy_config.AUTO_PROXY = True
-            proxy_config._proxy_unresolvable_until = time.monotonic() + 100
-            mock_cls = MagicMock()
-            with patch("http.client.HTTPConnection", mock_cls):
-                # Act
-                _conn, target = open_upstream_http_connection("example.com", 80, "/foo")
-            # Assert
-            mock_cls.assert_called_once_with("example.com", 80, timeout=30)
-            assert target == "/foo"
-        finally:
-            proxy_config.PROXY_URL = original_proxy_url
-            proxy_config.NO_PROXY = original_no_proxy
-            proxy_config.AUTO_PROXY = original_auto_proxy
+        proxy_config._proxy_unresolvable_until = time.monotonic() + 100
+        mock_cls = MagicMock()
+        with patch("http.client.HTTPConnection", mock_cls):
+            # Act
+            _conn, target = open_upstream_http_connection(
+                config, "example.com", 80, "/foo"
+            )
+        # Assert
+        mock_cls.assert_called_once_with("example.com", 80, timeout=30)
+        assert target == "/foo"
 
     def test_auto_proxy_success_connects_eagerly_and_returns_proxy_uri(self):
         """With AUTO_PROXY on and a reachable proxy, connect() is called eagerly.
 
         Pre-conditions:
             - PROXY_URL is "http://proxy:3128", NO_PROXY is empty, AUTO_PROXY
-              is True (all restored afterwards).
+              is True.
             - _proxy_unresolvable_until is 0.0 (expired; autouse fixture).
             - http.client.HTTPConnection is patched with a MagicMock whose
               connect() succeeds.
         Steps:
-            1. Call open_upstream_http_connection("example.com", 80, "/foo").
+            1. Call open_upstream_http_connection(config, "example.com", 80, "/foo").
         Expected results:
             - HTTPConnection was created once with ("proxy", 3128, timeout=30).
             - connect() was called once.
             - The returned target is "http://example.com/foo".
         """
-        original_proxy_url, original_no_proxy, original_auto_proxy = (
-            proxy_config.PROXY_URL,
-            proxy_config.NO_PROXY,
-            proxy_config.AUTO_PROXY,
+        # Arrange
+        config = make_config(
+            proxy_url="http://proxy:3128", no_proxy=[], auto_proxy=True
         )
-        try:
-            # Arrange
-            proxy_config.PROXY_URL = "http://proxy:3128"
-            proxy_config.NO_PROXY = []
-            proxy_config.AUTO_PROXY = True
-            # _proxy_unresolvable_until is 0.0 via the autouse fixture, i.e. already expired.
-            mock_cls = MagicMock()
-            with patch("http.client.HTTPConnection", mock_cls):
-                # Act
-                conn, target = open_upstream_http_connection("example.com", 80, "/foo")
-            # Assert
-            mock_cls.assert_called_once_with("proxy", 3128, timeout=30)
-            conn.connect.assert_called_once()
-            assert target == "http://example.com/foo"
-        finally:
-            proxy_config.PROXY_URL = original_proxy_url
-            proxy_config.NO_PROXY = original_no_proxy
-            proxy_config.AUTO_PROXY = original_auto_proxy
+        # _proxy_unresolvable_until is 0.0 via the autouse fixture, i.e. already expired.
+        mock_cls = MagicMock()
+        with patch("http.client.HTTPConnection", mock_cls):
+            # Act
+            conn, target = open_upstream_http_connection(
+                config, "example.com", 80, "/foo"
+            )
+        # Assert
+        mock_cls.assert_called_once_with("proxy", 3128, timeout=30)
+        conn.connect.assert_called_once()
+        assert target == "http://example.com/foo"
 
     def test_auto_proxy_gaierror_falls_back_and_caches(self):
         """A proxy DNS failure falls back to direct and records the recheck window.
 
         Pre-conditions:
             - PROXY_URL is "http://proxy:3128", NO_PROXY is empty, AUTO_PROXY
-              is True (all restored afterwards).
+              is True.
             - HTTPConnection is patched so connect() on the "proxy" host raises
               socket.gaierror; other hosts connect normally.
         Steps:
             1. Record the current monotonic time.
-            2. Call open_upstream_http_connection("example.com", 80, "/foo").
+            2. Call open_upstream_http_connection(config, "example.com", 80, "/foo").
         Expected results:
             - The returned target is "/foo" (direct request).
             - The last HTTPConnection call was ("example.com", 80, timeout=30).
             - _proxy_unresolvable_until is within 1 second of
-              (start time + AUTO_PROXY_RECHECK_SECONDS).
+              (start time + config.auto_proxy_recheck_seconds).
         """
-        original_proxy_url, original_no_proxy, original_auto_proxy = (
-            proxy_config.PROXY_URL,
-            proxy_config.NO_PROXY,
-            proxy_config.AUTO_PROXY,
+        # Arrange
+        config = make_config(
+            proxy_url="http://proxy:3128", no_proxy=[], auto_proxy=True
         )
-        try:
-            # Arrange
-            proxy_config.PROXY_URL = "http://proxy:3128"
-            proxy_config.NO_PROXY = []
-            proxy_config.AUTO_PROXY = True
 
-            def fake_http_connection(host, port, timeout=30):
-                conn = MagicMock()
-                if host == "proxy":
-                    conn.connect.side_effect = socket.gaierror(
-                        "Name or service not known"
-                    )
-                return conn
+        def fake_http_connection(host, port, timeout=30):
+            conn = MagicMock()
+            if host == "proxy":
+                conn.connect.side_effect = socket.gaierror("Name or service not known")
+            return conn
 
-            mock_cls = MagicMock(side_effect=fake_http_connection)
-            before = time.monotonic()
-            with patch("http.client.HTTPConnection", mock_cls):
-                # Act
-                _conn, target = open_upstream_http_connection("example.com", 80, "/foo")
-            # Assert
-            assert target == "/foo"
-            mock_cls.assert_called_with("example.com", 80, timeout=30)
-            expected = before + proxy_config.AUTO_PROXY_RECHECK_SECONDS
-            assert (
-                expected - 1 <= proxy_config._proxy_unresolvable_until <= expected + 1
+        mock_cls = MagicMock(side_effect=fake_http_connection)
+        before = time.monotonic()
+        with patch("http.client.HTTPConnection", mock_cls):
+            # Act
+            _conn, target = open_upstream_http_connection(
+                config, "example.com", 80, "/foo"
             )
-        finally:
-            proxy_config.PROXY_URL = original_proxy_url
-            proxy_config.NO_PROXY = original_no_proxy
-            proxy_config.AUTO_PROXY = original_auto_proxy
+        # Assert
+        assert target == "/foo"
+        mock_cls.assert_called_with("example.com", 80, timeout=30)
+        expected = before + config.auto_proxy_recheck_seconds
+        assert expected - 1 <= proxy_config._proxy_unresolvable_until <= expected + 1
 
     def test_does_not_fall_back_for_non_gaierror_when_auto_proxy_enabled(self):
         """With AUTO_PROXY on, non-DNS connect errors propagate without fallback.
 
         Pre-conditions:
             - PROXY_URL is "http://proxy:3128", NO_PROXY is empty, AUTO_PROXY
-              is True (all restored afterwards).
+              is True.
             - HTTPConnection is patched so connect() raises
               ConnectionRefusedError.
         Steps:
-            1. Call open_upstream_http_connection("example.com", 80, "/foo").
+            1. Call open_upstream_http_connection(config, "example.com", 80, "/foo").
         Expected results:
             - ConnectionRefusedError is raised to the caller.
         """
-        original_proxy_url, original_no_proxy, original_auto_proxy = (
-            proxy_config.PROXY_URL,
-            proxy_config.NO_PROXY,
-            proxy_config.AUTO_PROXY,
+        # Arrange
+        config = make_config(
+            proxy_url="http://proxy:3128", no_proxy=[], auto_proxy=True
         )
-        try:
-            # Arrange
-            proxy_config.PROXY_URL = "http://proxy:3128"
-            proxy_config.NO_PROXY = []
-            proxy_config.AUTO_PROXY = True
 
-            def fake_http_connection(host, port, timeout=30):
-                conn = MagicMock()
-                conn.connect.side_effect = ConnectionRefusedError("no proxy in test")
-                return conn
+        def fake_http_connection(host, port, timeout=30):
+            conn = MagicMock()
+            conn.connect.side_effect = ConnectionRefusedError("no proxy in test")
+            return conn
 
-            mock_cls = MagicMock(side_effect=fake_http_connection)
-            with patch("http.client.HTTPConnection", mock_cls):
-                # Act / Assert
-                try:
-                    open_upstream_http_connection("example.com", 80, "/foo")
-                    assert False, "expected ConnectionRefusedError"
-                except ConnectionRefusedError:
-                    pass
-        finally:
-            proxy_config.PROXY_URL = original_proxy_url
-            proxy_config.NO_PROXY = original_no_proxy
-            proxy_config.AUTO_PROXY = original_auto_proxy
+        mock_cls = MagicMock(side_effect=fake_http_connection)
+        with patch("http.client.HTTPConnection", mock_cls):
+            # Act / Assert
+            try:
+                open_upstream_http_connection(config, "example.com", 80, "/foo")
+                assert False, "expected ConnectionRefusedError"
+            except ConnectionRefusedError:
+                pass
 
 
 # ─────────────────────────────────────────────
-# PROXY_URL env var loading
+# Proxy settings loaded through validate_config
 # ─────────────────────────────────────────────
+
+
+def _validate(tmp_path, **env):
+    """Run validate_config on a minimal valid environment plus ``env``."""
+    return validate_config(
+        {"DNS_A_RECORD_IP": "1.2.3.4", "STATIC_DIR": str(tmp_path), **env}
+    )
 
 
 class TestProxyUrlEnvVar:
-    def test_module_loads_proxy_url_from_env(self, monkeypatch):
-        """The module reads PROXY_URL from HTTPS_PROXY at import time.
+    def test_config_loads_proxy_url_from_env(self, tmp_path):
+        """validate_config reads the forward-proxy URL from HTTPS_PROXY.
 
         Pre-conditions:
-            - All proxy variables are cleared, then HTTPS_PROXY is set to
-              "http://proxy:3128" via monkeypatch.
+            - The environment mapping sets HTTPS_PROXY to "http://proxy:3128".
         Steps:
-            1. Reload the proxy_config module.
+            1. Call validate_config with that mapping.
         Expected results:
-            - proxy_config.PROXY_URL equals "http://proxy:3128".
-            - The proxy variables are cleared and the module reloaded again
-              afterwards to avoid leaking state.
+            - config.proxy_url equals "http://proxy:3128".
         """
         # Arrange
-        for var in _ALL_PROXY_VARS:
-            monkeypatch.delenv(var, raising=False)
-        monkeypatch.setenv("HTTPS_PROXY", "http://proxy:3128")
+        env = {"HTTPS_PROXY": "http://proxy:3128"}
 
         # Act
-        importlib.reload(proxy_config)
+        config = _validate(tmp_path, **env)
 
         # Assert
-        try:
-            assert proxy_config.PROXY_URL == "http://proxy:3128"
-        finally:
-            for var in _ALL_PROXY_VARS:
-                monkeypatch.delenv(var, raising=False)
-            importlib.reload(proxy_config)
+        assert config.proxy_url == "http://proxy:3128"
 
-    def test_module_defaults_proxy_url_to_none_when_unset(self, monkeypatch):
-        """PROXY_URL is None when no proxy variable is set.
+    def test_config_defaults_proxy_url_to_none_when_unset(self, tmp_path):
+        """config.proxy_url is None when no proxy variable is set.
 
         Pre-conditions:
-            - All proxy variables are cleared from the environment.
+            - The environment mapping sets no proxy variable.
         Steps:
-            1. Reload the proxy_config module.
+            1. Call validate_config.
         Expected results:
-            - proxy_config.PROXY_URL is None.
+            - config.proxy_url is None.
         """
-        # Arrange
-        for var in _ALL_PROXY_VARS:
-            monkeypatch.delenv(var, raising=False)
-
-        # Act
-        importlib.reload(proxy_config)
+        # Arrange / Act
+        config = _validate(tmp_path)
 
         # Assert
-        assert proxy_config.PROXY_URL is None
-
-
-# ─────────────────────────────────────────────
-# NO_PROXY env var loading
-# ─────────────────────────────────────────────
+        assert config.proxy_url is None
 
 
 class TestNoProxyEnvVar:
-    def test_module_loads_no_proxy_from_env(self, monkeypatch):
-        """The module parses NO_PROXY from the environment at import time.
+    def test_config_loads_no_proxy_from_env(self, tmp_path):
+        """validate_config parses NO_PROXY into a list of entries.
 
         Pre-conditions:
-            - NO_PROXY variables are cleared, then NO_PROXY is set to
-              "example.com,internal.net" via monkeypatch.
+            - The environment mapping sets NO_PROXY to "example.com,internal.net".
         Steps:
-            1. Reload the proxy_config module.
+            1. Call validate_config with that mapping.
         Expected results:
-            - proxy_config.NO_PROXY equals ["example.com", "internal.net"].
-            - The variables are cleared and the module reloaded again
-              afterwards to avoid leaking state.
+            - config.no_proxy equals ["example.com", "internal.net"].
         """
         # Arrange
-        for var in _ALL_NO_PROXY_VARS:
-            monkeypatch.delenv(var, raising=False)
-        monkeypatch.setenv("NO_PROXY", "example.com,internal.net")
+        env = {"NO_PROXY": "example.com,internal.net"}
 
         # Act
-        importlib.reload(proxy_config)
+        config = _validate(tmp_path, **env)
 
         # Assert
-        try:
-            assert proxy_config.NO_PROXY == ["example.com", "internal.net"]
-        finally:
-            for var in _ALL_NO_PROXY_VARS:
-                monkeypatch.delenv(var, raising=False)
-            importlib.reload(proxy_config)
+        assert config.no_proxy == ["example.com", "internal.net"]
 
-    def test_module_defaults_no_proxy_to_empty_list_when_unset(self, monkeypatch):
-        """NO_PROXY is an empty list when no variable is set.
+    def test_config_prefers_uppercase_no_proxy_over_lowercase(self, tmp_path):
+        """NO_PROXY takes precedence over no_proxy when both are set.
 
         Pre-conditions:
-            - NO_PROXY and no_proxy are cleared from the environment.
+            - NO_PROXY="upper.com" and no_proxy="lower.com" are both set.
         Steps:
-            1. Reload the proxy_config module.
+            1. Call validate_config with that mapping.
         Expected results:
-            - proxy_config.NO_PROXY is [].
+            - config.no_proxy equals ["upper.com"].
         """
         # Arrange
-        for var in _ALL_NO_PROXY_VARS:
-            monkeypatch.delenv(var, raising=False)
+        env = {"NO_PROXY": "upper.com", "no_proxy": "lower.com"}
 
         # Act
-        importlib.reload(proxy_config)
+        config = _validate(tmp_path, **env)
 
         # Assert
-        assert proxy_config.NO_PROXY == []
+        assert config.no_proxy == ["upper.com"]
 
+    def test_config_defaults_no_proxy_to_empty_list_when_unset(self, tmp_path):
+        """config.no_proxy is an empty list when no variable is set.
 
-# ─────────────────────────────────────────────
-# AUTO_PROXY env var loading
-# ─────────────────────────────────────────────
+        Pre-conditions:
+            - The environment mapping sets neither NO_PROXY nor no_proxy.
+        Steps:
+            1. Call validate_config.
+        Expected results:
+            - config.no_proxy is [].
+        """
+        # Arrange / Act
+        config = _validate(tmp_path)
+
+        # Assert
+        assert config.no_proxy == []
 
 
 class TestAutoProxyEnvVar:
-    def test_module_loads_auto_proxy_from_env(self, monkeypatch):
-        """The module reads the AUTO_PROXY flag from the environment at import time.
+    def test_config_loads_auto_proxy_from_env(self, tmp_path):
+        """validate_config reads the AUTO_PROXY flag.
 
         Pre-conditions:
-            - AUTO_PROXY=true is set via monkeypatch.
+            - The environment mapping sets AUTO_PROXY=true.
         Steps:
-            1. Reload the proxy_config module.
+            1. Call validate_config with that mapping.
         Expected results:
-            - proxy_config.AUTO_PROXY is True.
-            - The variable is removed and the module reloaded again afterwards
-              to avoid leaking state.
+            - config.auto_proxy is True.
         """
         # Arrange
-        monkeypatch.setenv("AUTO_PROXY", "true")
+        env = {"AUTO_PROXY": "true"}
 
         # Act
-        importlib.reload(proxy_config)
+        config = _validate(tmp_path, **env)
 
         # Assert
-        try:
-            assert proxy_config.AUTO_PROXY is True
-        finally:
-            monkeypatch.delenv("AUTO_PROXY", raising=False)
-            importlib.reload(proxy_config)
+        assert config.auto_proxy is True
 
-    def test_module_defaults_auto_proxy_to_false_when_unset(self, monkeypatch):
-        """AUTO_PROXY is False when the variable is unset.
+    def test_config_defaults_auto_proxy_to_false_when_unset(self, tmp_path):
+        """config.auto_proxy is False when the variable is unset.
 
         Pre-conditions:
-            - AUTO_PROXY is removed from the environment.
+            - The environment mapping does not set AUTO_PROXY.
         Steps:
-            1. Reload the proxy_config module.
+            1. Call validate_config.
         Expected results:
-            - proxy_config.AUTO_PROXY is False.
+            - config.auto_proxy is False.
         """
-        # Arrange
-        monkeypatch.delenv("AUTO_PROXY", raising=False)
-
-        # Act
-        importlib.reload(proxy_config)
+        # Arrange / Act
+        config = _validate(tmp_path)
 
         # Assert
-        assert proxy_config.AUTO_PROXY is False
-
-
-# ─────────────────────────────────────────────
-# AUTO_PROXY_RECHECK_SECONDS env var loading
-# ─────────────────────────────────────────────
+        assert config.auto_proxy is False
 
 
 class TestAutoProxyRecheckSecondsEnvVar:
-    def test_module_loads_auto_proxy_recheck_seconds_from_env(self, monkeypatch):
-        """The module reads AUTO_PROXY_RECHECK_SECONDS from the environment.
+    def test_config_loads_auto_proxy_recheck_seconds_from_env(self, tmp_path):
+        """validate_config reads AUTO_PROXY_RECHECK_SECONDS.
 
         Pre-conditions:
-            - AUTO_PROXY_RECHECK_SECONDS=45 is set via monkeypatch.
+            - The environment mapping sets AUTO_PROXY_RECHECK_SECONDS=45.
         Steps:
-            1. Reload the proxy_config module.
+            1. Call validate_config with that mapping.
         Expected results:
-            - proxy_config.AUTO_PROXY_RECHECK_SECONDS equals 45.
-            - The variable is removed and the module reloaded again afterwards
-              to avoid leaking state.
+            - config.auto_proxy_recheck_seconds equals 45.
         """
         # Arrange
-        monkeypatch.setenv("AUTO_PROXY_RECHECK_SECONDS", "45")
+        env = {"AUTO_PROXY_RECHECK_SECONDS": "45"}
 
         # Act
-        importlib.reload(proxy_config)
+        config = _validate(tmp_path, **env)
 
         # Assert
-        try:
-            assert proxy_config.AUTO_PROXY_RECHECK_SECONDS == 45
-        finally:
-            monkeypatch.delenv("AUTO_PROXY_RECHECK_SECONDS", raising=False)
-            importlib.reload(proxy_config)
+        assert config.auto_proxy_recheck_seconds == 45
 
-    def test_module_defaults_auto_proxy_recheck_seconds_to_30_when_unset(
-        self, monkeypatch
+    def test_config_defaults_auto_proxy_recheck_seconds_to_30_when_unset(
+        self, tmp_path
     ):
         """AUTO_PROXY_RECHECK_SECONDS defaults to 30 when unset.
 
         Pre-conditions:
-            - AUTO_PROXY_RECHECK_SECONDS is removed from the environment.
+            - The environment mapping does not set AUTO_PROXY_RECHECK_SECONDS.
         Steps:
-            1. Reload the proxy_config module.
+            1. Call validate_config.
         Expected results:
-            - proxy_config.AUTO_PROXY_RECHECK_SECONDS equals 30.
+            - config.auto_proxy_recheck_seconds equals 30.
         """
-        # Arrange
-        monkeypatch.delenv("AUTO_PROXY_RECHECK_SECONDS", raising=False)
-
-        # Act
-        importlib.reload(proxy_config)
+        # Arrange / Act
+        config = _validate(tmp_path)
 
         # Assert
-        assert proxy_config.AUTO_PROXY_RECHECK_SECONDS == 30
+        assert config.auto_proxy_recheck_seconds == 30

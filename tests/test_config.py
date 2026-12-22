@@ -8,22 +8,27 @@ Each test documents:
 and marks the Arrange / Act / Assert sections with comments.
 """
 
-import importlib
 import logging
+import socket
+import tempfile
 
 import pytest
 
 from wonderwall.config import (
     ConfigError,
-    env_int,
+    check_bind_preconditions,
+    parse_dns_a_record_ip,
     parse_forward_ports,
+    parse_http_upstream_ports,
+    parse_internal_subnet,
     parse_log_file,
     parse_log_level,
+    prepare_static_dir,
     validate_config,
 )
 from wonderwall.logging_configuration import setup_logger
 
-VALID = {"DNS_A_RECORD_IP": "1.2.3.4"}
+VALID = {"DNS_A_RECORD_IP": "1.2.3.4", "STATIC_DIR": tempfile.mkdtemp()}
 
 
 def _errors_for(**overrides):
@@ -86,7 +91,9 @@ class TestValidateConfig:
         with pytest.raises(ConfigError, match="DNS_A_RECORD_IP is required"):
             validate_config({})
 
-    @pytest.mark.parametrize("name", ["DNS_PORT", "HTTP_PORT", "UPSTREAM_PORT"])
+    @pytest.mark.parametrize(
+        "name", ["DNS_PORT", "HTTP_PORT", "HTTPS_PORT", "UPSTREAM_PORT"]
+    )
     @pytest.mark.parametrize("value", ["abc", "0", "65536", "-1"])
     def test_rejects_bad_ports(self, name, value):
         """Port settings must be integers in 1-65535.
@@ -160,22 +167,369 @@ class TestValidateConfig:
         for name in ("DNS_A_RECORD_IP", "DNS_PORT", "FORWARD_PORTS"):
             assert name in message
 
-    def test_forward_port_collides_with_reserved_port(self):
-        """A FORWARD_PORTS listen port may not reuse a reserved service port.
+    def test_forward_port_collides_with_https_port(self):
+        """A FORWARD_PORTS listen port may not reuse the HTTPS_PORT.
 
         Pre-conditions:
-            - FORWARD_PORTS listens on 443 and 443 is reserved.
+            - FORWARD_PORTS listens on 443 and HTTPS_PORT is the default 443.
         Steps:
-            1. Call validate_config with reserved_ports.
+            1. Call validate_config.
         Expected results:
             - A ConfigError mentions the collision.
         """
         # Arrange / Act
         with pytest.raises(ConfigError, match="collides with the SNI proxy port"):
-            validate_config(
-                {**VALID, "FORWARD_PORTS": "h:443:443"},
-                reserved_ports={"SNI proxy": 443},
+            validate_config({**VALID, "FORWARD_PORTS": "h:443:443"})
+
+
+class TestClientHelloTimeout:
+    def test_default_and_override(self):
+        """CLIENT_HELLO_TIMEOUT defaults to 10 seconds and can be overridden.
+
+        Pre-conditions:
+            - CLIENT_HELLO_TIMEOUT unset, then "2.5".
+        Steps:
+            1. Call validate_config for each.
+        Expected results:
+            - client_hello_timeout is 10.0, then 2.5.
+        """
+        # Arrange / Act
+        default = validate_config(VALID).client_hello_timeout
+        custom = validate_config({**VALID, "CLIENT_HELLO_TIMEOUT": "2.5"})
+
+        # Assert
+        assert default == 10.0
+        assert custom.client_hello_timeout == 2.5
+
+    @pytest.mark.parametrize("value", ["abc", "0", "-1", "nan", "inf"])
+    def test_rejects_invalid_values(self, value):
+        """A non-numeric, non-positive or non-finite timeout is reported at startup.
+
+        Pre-conditions:
+            - CLIENT_HELLO_TIMEOUT is an invalid value.
+        Steps:
+            1. Call validate_config.
+        Expected results:
+            - ConfigError mentions CLIENT_HELLO_TIMEOUT (this used to crash at import).
+        """
+        # Arrange / Act
+        errors = _errors_for(CLIENT_HELLO_TIMEOUT=value)
+
+        # Assert
+        assert any("CLIENT_HELLO_TIMEOUT" in e for e in errors)
+
+
+class TestServicePortCollisions:
+    def test_forward_port_collides_with_configured_dns_and_http_ports(self):
+        """FORWARD_PORTS may not reuse the (possibly customised) DNS or HTTP port.
+
+        Pre-conditions:
+            - DNS_PORT=5353 and HTTP_PORT=8080; FORWARD_PORTS listens on both.
+        Steps:
+            1. Call validate_config.
+        Expected results:
+            - ConfigError mentions both collisions, with no caller-supplied reserved_ports.
+        """
+        # Arrange / Act
+        errors = _errors_for(
+            DNS_PORT="5353", HTTP_PORT="8080", FORWARD_PORTS="h:5353:1,h:8080:1"
+        )
+
+        # Assert
+        assert any("DNS server port (5353)" in e for e in errors)
+        assert any("HTTP proxy port (8080)" in e for e in errors)
+
+
+class TestEagerServiceConfig:
+    def test_rejects_invalid_internal_subnet(self):
+        """A typo in INTERNAL_SUBNET is reported at startup, not inside the DNS thread.
+
+        Pre-conditions:
+            - INTERNAL_SUBNET is "172.128.0.0/240".
+            - LOG_LEVEL is also invalid.
+        Steps:
+            1. Call validate_config.
+        Expected results:
+            - ConfigError lists both INTERNAL_SUBNET and LOG_LEVEL.
+        """
+        # Arrange / Act
+        errors = _errors_for(INTERNAL_SUBNET="172.128.0.0/240", LOG_LEVEL="loud")
+
+        # Assert
+        assert any("INTERNAL_SUBNET" in e for e in errors)
+        assert any("LOG_LEVEL" in e for e in errors)
+
+    def test_accepts_valid_internal_subnet(self):
+        """A valid CIDR passes validation.
+
+        Pre-conditions:
+            - INTERNAL_SUBNET is "172.128.0.0/24".
+        Steps:
+            1. Call validate_config.
+        Expected results:
+            - No ConfigError is raised.
+        """
+        # Arrange / Act / Assert
+        validate_config({**VALID, "INTERNAL_SUBNET": "172.128.0.0/24"})
+
+    def test_rejects_uncreatable_static_dir(self, tmp_path):
+        """A STATIC_DIR that cannot be created is reported at startup.
+
+        Pre-conditions:
+            - STATIC_DIR is beneath a regular file, so it cannot be created.
+        Steps:
+            1. Call validate_config.
+        Expected results:
+            - ConfigError mentions STATIC_DIR.
+        """
+        # Arrange
+        blocker = tmp_path / "file"
+        blocker.write_text("x")
+
+        # Act
+        errors = _errors_for(
+            STATIC_DIR=str(blocker / "static"), STATIC_DOMAIN="cooldomain.com"
+        )
+
+        # Assert
+        assert any("STATIC_DIR" in e for e in errors)
+
+
+class TestSharedServiceParsers:
+    def test_internal_subnet_is_trimmed_and_blank_is_unset(self):
+        """INTERNAL_SUBNET is cleaned the same way for every caller.
+
+        Pre-conditions:
+            - Values with surrounding whitespace, blank, and None.
+        Steps:
+            1. Call parse_internal_subnet on each.
+        Expected results:
+            - Padded CIDR parses; blank and None give None.
+        """
+        # Arrange / Act / Assert
+        assert str(parse_internal_subnet("  10.0.0.0/8 ")) == "10.0.0.0/8"
+        assert parse_internal_subnet("   ") is None
+        assert parse_internal_subnet(None) is None
+
+    def test_padded_subnet_valid_for_startup_and_dns_thread(self):
+        """A padded INTERNAL_SUBNET is accepted by validate_config and gives the same network.
+
+        Pre-conditions:
+            - INTERNAL_SUBNET has leading and trailing spaces.
+        Steps:
+            1. Call validate_config.
+            2. Call parse_internal_subnet on the same raw value.
+        Expected results:
+            - Both agree on the network.
+        """
+        # Arrange
+        raw = " 172.128.0.0/24 "
+
+        # Act
+        config = validate_config({**VALID, "INTERNAL_SUBNET": raw})
+
+        # Assert
+        assert config.internal_subnet == parse_internal_subnet(raw)
+
+    def test_internal_subnet_invalid_raises(self):
+        """An invalid CIDR raises ValueError naming the variable.
+
+        Pre-conditions:
+            - Value "172.128.0.0/240".
+        Steps:
+            1. Call parse_internal_subnet.
+        Expected results:
+            - ValueError mentioning INTERNAL_SUBNET.
+        """
+        # Arrange / Act / Assert
+        with pytest.raises(ValueError, match="INTERNAL_SUBNET"):
+            parse_internal_subnet("172.128.0.0/240")
+
+    def test_dns_a_record_ip_trimmed_and_validated(self):
+        """DNS_A_RECORD_IP is stripped, and missing or non-IPv4 values raise.
+
+        Pre-conditions:
+            - Padded valid, missing, and IPv6 values.
+        Steps:
+            1. Call parse_dns_a_record_ip on each.
+        Expected results:
+            - Padded value is returned trimmed; others raise ValueError.
+        """
+        # Arrange / Act / Assert
+        assert parse_dns_a_record_ip(" 1.2.3.4 ") == "1.2.3.4"
+        with pytest.raises(ValueError, match="required"):
+            parse_dns_a_record_ip(None)
+        with pytest.raises(ValueError, match="IPv4"):
+            parse_dns_a_record_ip("::1")
+
+    def test_prepare_static_dir_trims_and_creates(self, tmp_path):
+        """STATIC_DIR is stripped and created, with blank meaning the default.
+
+        Pre-conditions:
+            - A padded path to a not-yet-existing directory.
+        Steps:
+            1. Call prepare_static_dir.
+        Expected results:
+            - The trimmed path is returned and exists.
+        """
+        # Arrange
+        target = tmp_path / "new"
+
+        # Act
+        result = prepare_static_dir(f"  {target} ")
+
+        # Assert
+        assert result == str(target)
+        assert target.is_dir()
+
+
+class TestCheckBindPreconditions:
+    def test_reports_ports_already_in_use(self):
+        """Ports that are already bound are reported together.
+
+        Pre-conditions:
+            - A UDP socket and a TCP socket (listening) hold ephemeral ports.
+        Steps:
+            1. Build a Config using those ports for DNS and HTTP.
+            2. Call check_bind_preconditions.
+        Expected results:
+            - ConfigError mentions DNS_PORT and HTTP_PORT.
+        """
+        # Arrange
+        with (
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp,
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp,
+        ):
+            udp.bind(("0.0.0.0", 0))
+            tcp.bind(("0.0.0.0", 0))
+            tcp.listen()
+            config = validate_config(
+                {
+                    **VALID,
+                    "DNS_PORT": str(udp.getsockname()[1]),
+                    "HTTP_PORT": str(tcp.getsockname()[1]),
+                }
             )
+
+            # Act
+            with pytest.raises(ConfigError) as exc:
+                check_bind_preconditions(config)
+
+        # Assert
+        assert any("DNS_PORT" in e for e in exc.value.errors)
+        assert any("HTTP_PORT" in e for e in exc.value.errors)
+
+    def test_passes_when_ports_free(self):
+        """Free ports pass the precheck.
+
+        Pre-conditions:
+            - Ephemeral ports are released before the check.
+        Steps:
+            1. Call check_bind_preconditions.
+        Expected results:
+            - No exception.
+        """
+        # Arrange
+        with socket.socket() as s:
+            s.bind(("0.0.0.0", 0))
+            port = s.getsockname()[1]
+        config = validate_config(
+            {**VALID, "DNS_PORT": str(port), "HTTP_PORT": str(port)}
+        )
+
+        # Act / Assert
+        check_bind_preconditions(config)
+
+
+class TestParseHttpUpstreamPorts:
+    @pytest.mark.parametrize("raw", [None, "", "  "])
+    def test_default_is_port_80(self, raw):
+        """Unset or blank HTTP_UPSTREAM_PORT permits only port 80.
+
+        Pre-conditions:
+            - The value is None, empty or whitespace-only.
+        Steps:
+            1. Call parse_http_upstream_ports.
+        Expected results:
+            - The result is {80} and no errors are reported.
+        """
+        # Arrange
+        errors: list[str] = []
+
+        # Act
+        ports = parse_http_upstream_ports(raw, errors)
+
+        # Assert
+        assert ports == frozenset({80})
+        assert errors == []
+
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [
+            ("8080", {8080}),
+            ("80,8080", {80, 8080}),
+            (" 80 , 443 ,80", {80, 443}),
+        ],
+    )
+    def test_parses_comma_separated_ports(self, raw, expected):
+        """Single ports are accepted, tolerating whitespace and duplicates.
+
+        Pre-conditions:
+            - The value is one or more valid ports separated by commas.
+        Steps:
+            1. Call parse_http_upstream_ports.
+        Expected results:
+            - The result holds exactly the listed ports and no errors are reported.
+        """
+        # Arrange
+        errors: list[str] = []
+
+        # Act
+        ports = parse_http_upstream_ports(raw, errors)
+
+        # Assert
+        assert ports == frozenset(expected)
+        assert errors == []
+
+    @pytest.mark.parametrize(
+        "raw", ["80-90", "abc", "0", "65536", "-1", "80,,443", "80,x", "8 0"]
+    )
+    def test_rejects_invalid_entries(self, raw):
+        """Ranges, non-numeric, out-of-range and empty entries are reported.
+
+        Pre-conditions:
+            - The value contains an entry that is not a single port in 1-65535.
+        Steps:
+            1. Call parse_http_upstream_ports.
+        Expected results:
+            - Each error names HTTP_UPSTREAM_PORT.
+            - The result falls back to the default {80}.
+        """
+        # Arrange
+        errors: list[str] = []
+
+        # Act
+        ports = parse_http_upstream_ports(raw, errors)
+
+        # Assert
+        assert errors and all(e.startswith("HTTP_UPSTREAM_PORT") for e in errors)
+        assert ports == frozenset({80})
+
+    def test_validate_config_reports_bad_value(self):
+        """validate_config surfaces an invalid HTTP_UPSTREAM_PORT.
+
+        Pre-conditions:
+            - HTTP_UPSTREAM_PORT is a range ("80-90").
+        Steps:
+            1. Call validate_config.
+        Expected results:
+            - A reported error names HTTP_UPSTREAM_PORT.
+        """
+        # Arrange / Act
+        errors = _errors_for(HTTP_UPSTREAM_PORT="80-90")
+
+        # Assert
+        assert any(e.startswith("HTTP_UPSTREAM_PORT") for e in errors)
 
 
 class TestParseForwardPorts:
@@ -250,53 +604,6 @@ class TestHelpers:
         assert parse_log_level("bogus") is None
         assert parse_log_file("") is None
         assert parse_log_file("/tmp/x.log") == "/tmp/x.log"
-
-    def test_env_int_never_raises(self, monkeypatch):
-        """Import-time reads fall back to the default for bad values.
-
-        Pre-conditions:
-            - The variable is non-numeric, then out of range, then valid.
-        Steps:
-            1. Call env_int for each.
-        Expected results:
-            - Default, default, parsed value.
-        """
-        # Arrange / Act / Assert
-        monkeypatch.setenv("X_TEST", "abc")
-        assert env_int("X_TEST", 7, 1, 10) == 7
-        monkeypatch.setenv("X_TEST", "99")
-        assert env_int("X_TEST", 7, 1, 10) == 7
-        monkeypatch.setenv("X_TEST", "5")
-        assert env_int("X_TEST", 7, 1, 10) == 5
-
-    def test_modules_import_with_invalid_values(self, monkeypatch):
-        """Bad numeric env values no longer break module import.
-
-        Pre-conditions:
-            - DNS_PORT and AUTO_PROXY_RECHECK_SECONDS are invalid.
-        Steps:
-            1. Reload the modules reading them.
-        Expected results:
-            - No exception; defaults are used.
-        """
-        # Arrange
-        from wonderwall import dns, proxy_config
-
-        monkeypatch.setenv("DNS_PORT", "abc")
-        monkeypatch.setenv("AUTO_PROXY_RECHECK_SECONDS", "-3")
-
-        # Act
-        try:
-            importlib.reload(dns)
-            importlib.reload(proxy_config)
-
-            # Assert
-            assert dns.DNS_PORT == 53
-            assert proxy_config.AUTO_PROXY_RECHECK_SECONDS == 30
-        finally:
-            monkeypatch.undo()
-            importlib.reload(dns)
-            importlib.reload(proxy_config)
 
 
 class TestSetupLogger:

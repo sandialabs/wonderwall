@@ -10,11 +10,8 @@ and marks the Arrange / Act / Assert sections with comments.
 
 import socket
 
-import wonderwall.https_proxy as proxy_module
 from tests.helpers import build_client_hello
-from wonderwall.https_proxy import (
-    _wildcard_to_regex,
-)
+from wonderwall.support.host_patterns import wildcard_to_regex
 
 
 def _connect_and_relay(port: int, data: bytes, timeout: float = 3.0) -> bytes:
@@ -81,12 +78,12 @@ class TestTlsProxy:
         # Assert
         assert received == b""
 
-    def test_proxy_closes_on_static_host(self, proxy_server, monkeypatch):
+    def test_proxy_closes_on_static_host(self, proxy_server):
         """SNI hostname matching STATIC_DOMAIN causes the proxy to close the connection.
 
         Pre-conditions:
             - The proxy_server fixture is running.
-            - STATIC_DOMAIN is set to "localhost" via monkeypatch.
+            - static_domain is set to "localhost" via proxy_server.configure.
             - A ClientHello for "localhost".
         Steps:
             1. Send the ClientHello to the proxy port and read the response.
@@ -94,7 +91,7 @@ class TestTlsProxy:
             - Nothing is received (b"").
         """
         # Arrange
-        monkeypatch.setattr(proxy_module, "STATIC_DOMAIN", "localhost")
+        proxy_server.configure(static_domain="localhost")
         hello = build_client_hello("localhost")
 
         # Act
@@ -103,12 +100,12 @@ class TestTlsProxy:
         # Assert
         assert received == b""
 
-    def test_proxy_closes_on_disallowed_host(self, proxy_server, monkeypatch):
+    def test_proxy_closes_on_disallowed_host(self, proxy_server):
         """SNI hostname not in ALLOWED_HOSTS causes the proxy to close the connection.
 
         Pre-conditions:
             - The proxy_server fixture is running.
-            - ALLOWED_HOSTS matches only "other.com" (via monkeypatch).
+            - allowed_hosts matches only "other.com" (via proxy_server.configure).
             - A ClientHello for "localhost".
         Steps:
             1. Send the ClientHello to the proxy port and read the response.
@@ -116,9 +113,7 @@ class TestTlsProxy:
             - Nothing is received (b"").
         """
         # Arrange
-        monkeypatch.setattr(
-            proxy_module, "ALLOWED_HOSTS", [_wildcard_to_regex("other.com")]
-        )
+        proxy_server.configure(allowed_hosts=[wildcard_to_regex("other.com")])
         hello = build_client_hello("localhost")
 
         # Act

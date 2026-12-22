@@ -9,53 +9,52 @@ and marks the Arrange / Act / Assert sections with comments.
 """
 
 import asyncio
+import tempfile
 from unittest.mock import AsyncMock, MagicMock
 
-import wonderwall.https_proxy as proxy_module
-from tests.helpers import build_client_hello
-from wonderwall.https_proxy import (
-    _parse_allowed_hosts,
-    handle_tls,
-)
+from tests.helpers import build_client_hello, make_config
+from wonderwall.config import validate_config
+from wonderwall.https_proxy import handle_tls
+from wonderwall.support.host_patterns import parse_allowed_hosts
 
 # ─────────────────────────────────────────────
-# _parse_allowed_hosts
+# parse_allowed_hosts
 # ─────────────────────────────────────────────
 
 
 class TestParseAllowedHosts:
     def test_returns_none_when_env_not_set(self):
-        """_parse_allowed_hosts(None) means no restriction.
+        """parse_allowed_hosts(None) means no restriction.
 
         Pre-conditions:
             - The env value is None.
         Steps:
-            1. Call _parse_allowed_hosts(None).
+            1. Call parse_allowed_hosts(None).
         Expected results:
             - The result is None.
         """
         # Arrange: nothing to set up.
 
         # Act
-        result = _parse_allowed_hosts(None)
+        result = parse_allowed_hosts(None)
 
         # Assert
         assert result is None
 
     def test_returns_none_for_empty_string(self):
-        """_parse_allowed_hosts("") means no restriction.
+        """parse_allowed_hosts("") means no restriction.
 
         Pre-conditions:
             - The env value is an empty string.
         Steps:
-            1. Call _parse_allowed_hosts("").
+            1. Call parse_allowed_hosts("").
         Expected results:
             - The result is None.
         """
         # Arrange: nothing to set up.
 
         # Act
-        result = _parse_allowed_hosts("")
+        result = parse_allowed_hosts("")
 
         # Assert
         assert result is None
@@ -66,14 +65,14 @@ class TestParseAllowedHosts:
         Pre-conditions:
             - The env value is "example.com".
         Steps:
-            1. Call _parse_allowed_hosts("example.com").
+            1. Call parse_allowed_hosts("example.com").
         Expected results:
             - The result is a list of length 1.
         """
         # Arrange: nothing to set up.
 
         # Act
-        result = _parse_allowed_hosts("example.com")
+        result = parse_allowed_hosts("example.com")
 
         # Assert
         assert result is not None
@@ -85,14 +84,14 @@ class TestParseAllowedHosts:
         Pre-conditions:
             - The env value is "foo.com,bar.com".
         Steps:
-            1. Call _parse_allowed_hosts on the value.
+            1. Call parse_allowed_hosts on the value.
         Expected results:
             - The result is a list of length 2.
         """
         # Arrange: nothing to set up.
 
         # Act
-        result = _parse_allowed_hosts("foo.com,bar.com")
+        result = parse_allowed_hosts("foo.com,bar.com")
 
         # Assert
         assert result is not None
@@ -104,14 +103,14 @@ class TestParseAllowedHosts:
         Pre-conditions:
             - The env value is " foo.com , bar.com ".
         Steps:
-            1. Call _parse_allowed_hosts on the value.
+            1. Call parse_allowed_hosts on the value.
         Expected results:
             - The result is a list of length 2.
         """
         # Arrange: nothing to set up.
 
         # Act
-        result = _parse_allowed_hosts(" foo.com , bar.com ")
+        result = parse_allowed_hosts(" foo.com , bar.com ")
 
         # Assert
         assert result is not None
@@ -129,7 +128,7 @@ class TestParseAllowedHosts:
             - The match succeeds.
         """
         # Arrange
-        result = _parse_allowed_hosts("example.com")
+        result = parse_allowed_hosts("example.com")
 
         # Act
         match = result[0].fullmatch("example.com") if result else None
@@ -150,7 +149,7 @@ class TestParseAllowedHosts:
             - There is no match.
         """
         # Arrange
-        result = _parse_allowed_hosts("example.com")
+        result = parse_allowed_hosts("example.com")
 
         # Act
         match = result[0].fullmatch("sub.example.com") if result else None
@@ -171,7 +170,7 @@ class TestParseAllowedHosts:
             - The match succeeds.
         """
         # Arrange
-        result = _parse_allowed_hosts("*.example.com")
+        result = parse_allowed_hosts("*.example.com")
 
         # Act
         match = result[0].fullmatch("something.example.com") if result else None
@@ -193,7 +192,7 @@ class TestParseAllowedHosts:
             - The match succeeds.
         """
         # Arrange
-        result = _parse_allowed_hosts("*.example.com")
+        result = parse_allowed_hosts("*.example.com")
 
         # Act
         match = (
@@ -218,7 +217,7 @@ class TestParseAllowedHosts:
             - There is no match.
         """
         # Arrange
-        result = _parse_allowed_hosts("*.example.com")
+        result = parse_allowed_hosts("*.example.com")
 
         # Act
         match = result[0].fullmatch("example.com") if result else None
@@ -239,7 +238,7 @@ class TestParseAllowedHosts:
             - The match succeeds.
         """
         # Arrange
-        result = _parse_allowed_hosts("some*.blah.com")
+        result = parse_allowed_hosts("some*.blah.com")
 
         # Act
         match = result[0].fullmatch("something.blah.com") if result else None
@@ -261,7 +260,7 @@ class TestParseAllowedHosts:
             - There is no match.
         """
         # Arrange
-        result = _parse_allowed_hosts("some*.blah.com")
+        result = parse_allowed_hosts("some*.blah.com")
 
         # Act
         match = (
@@ -286,7 +285,7 @@ class TestParseAllowedHosts:
             - "evil.com" matches none.
         """
         # Arrange
-        result = _parse_allowed_hosts("good.com,*.internal.net")
+        result = parse_allowed_hosts("good.com,*.internal.net")
 
         # Act
         matches_good = result is not None and any(
@@ -310,10 +309,9 @@ class TestParseAllowedHosts:
 
         Pre-conditions:
             - A ClientHello for "anything.com".
-            - ALLOWED_HOSTS is temporarily [] and STATIC_DOMAIN is "".
+            - A Config with allowed_hosts [] and static_domain "".
         Steps:
-            1. Await handle_tls(reader, writer).
-            2. Restore the module settings.
+            1. Await handle_tls(config, reader, writer).
         Expected results:
             - writer.close is called once.
         """
@@ -328,19 +326,10 @@ class TestParseAllowedHosts:
             writer.close = MagicMock()
             writer.drain = AsyncMock()
             writer.write = MagicMock()
-            original_allowed, original_static = (
-                proxy_module.ALLOWED_HOSTS,
-                proxy_module.STATIC_DOMAIN,
-            )
+            config = make_config(allowed_hosts=[], static_domain="")
 
             # Act
-            try:
-                proxy_module.ALLOWED_HOSTS = []
-                proxy_module.STATIC_DOMAIN = ""
-                await handle_tls(reader, writer)
-            finally:
-                proxy_module.ALLOWED_HOSTS = original_allowed
-                proxy_module.STATIC_DOMAIN = original_static
+            await handle_tls(config, reader, writer)
 
             # Assert
             writer.close.assert_called_once()
@@ -349,108 +338,104 @@ class TestParseAllowedHosts:
 
 
 # ─────────────────────────────────────────────
-# ALLOWED_HOSTS env var loading
+# ALLOWED_HOSTS / STATIC_DOMAIN env var loading
 # ─────────────────────────────────────────────
+
+_ENV = {"DNS_A_RECORD_IP": "1.2.3.4", "STATIC_DIR": tempfile.gettempdir()}
 
 
 class TestAllowedHostsEnvVar:
-    def test_module_loads_allowed_hosts_from_env(self, monkeypatch):
-        """Reloading the module parses ALLOWED_HOSTS from the environment.
+    def test_config_loads_allowed_hosts_from_env(self):
+        """validate_config parses ALLOWED_HOSTS from the environment.
 
         Pre-conditions:
-            - ALLOWED_HOSTS env var is "example.com,*.internal" (monkeypatch).
+            - ALLOWED_HOSTS is "example.com,*.internal".
         Steps:
-            1. Reload wonderwall.https_proxy.
+            1. Call validate_config.
         Expected results:
-            - m.ALLOWED_HOSTS is a list of two patterns.
-            - The first matches "example.com"; the second matches
-              "api.internal".
+            - config.allowed_hosts is a list of two patterns.
+            - The first matches "example.com"; the second matches "api.internal".
         """
-        import importlib
-
         # Arrange
-        monkeypatch.setenv("ALLOWED_HOSTS", "example.com,*.internal")
-        import wonderwall.https_proxy as m
+        env = {**_ENV, "ALLOWED_HOSTS": "example.com,*.internal"}
 
         # Act
-        importlib.reload(m)
+        config = validate_config(env)
 
         # Assert
-        assert m.ALLOWED_HOSTS is not None
-        assert len(m.ALLOWED_HOSTS) == 2
-        assert m.ALLOWED_HOSTS[0].fullmatch("example.com")
-        assert m.ALLOWED_HOSTS[1].fullmatch("api.internal")
+        assert config.allowed_hosts is not None
+        assert len(config.allowed_hosts) == 2
+        assert config.allowed_hosts[0].fullmatch("example.com")
+        assert config.allowed_hosts[1].fullmatch("api.internal")
 
-    def test_module_allows_all_when_env_not_set(self, monkeypatch):
-        """Reloading without ALLOWED_HOSTS leaves it as None (allow all).
+    def test_config_allows_all_when_env_not_set(self):
+        """Without ALLOWED_HOSTS, config.allowed_hosts is None (allow all).
 
         Pre-conditions:
-            - ALLOWED_HOSTS env var is removed (monkeypatch).
+            - ALLOWED_HOSTS is absent from the environment.
         Steps:
-            1. Reload wonderwall.https_proxy.
+            1. Call validate_config.
         Expected results:
-            - m.ALLOWED_HOSTS is None.
+            - config.allowed_hosts is None.
         """
-        import importlib
-
-        # Arrange
-        monkeypatch.delenv("ALLOWED_HOSTS", raising=False)
-        import wonderwall.https_proxy as m
-
-        # Act
-        importlib.reload(m)
+        # Arrange / Act
+        config = validate_config(_ENV)
 
         # Assert
-        assert m.ALLOWED_HOSTS is None
-
-
-# ─────────────────────────────────────────────
-# STATIC_DOMAIN env var loading
-# ─────────────────────────────────────────────
+        assert config.allowed_hosts is None
 
 
 class TestStaticDomainEnvVar:
-    def test_module_loads_static_domain_from_env(self, monkeypatch):
-        """Reloading the module reads STATIC_DOMAIN from the environment.
+    def test_config_loads_static_domain_from_env(self):
+        """validate_config reads STATIC_DOMAIN from the environment.
 
         Pre-conditions:
-            - STATIC_DOMAIN env var is "mystatic.local" (monkeypatch).
+            - STATIC_DOMAIN is "mystatic.local".
         Steps:
-            1. Reload wonderwall.https_proxy.
+            1. Call validate_config.
         Expected results:
-            - m.STATIC_DOMAIN equals "mystatic.local".
+            - config.static_domain equals "mystatic.local".
         """
-        import importlib
-
         # Arrange
-        monkeypatch.setenv("STATIC_DOMAIN", "mystatic.local")
-        import wonderwall.https_proxy as m
+        env = {**_ENV, "STATIC_DOMAIN": "mystatic.local"}
 
         # Act
-        importlib.reload(m)
+        config = validate_config(env)
 
         # Assert
-        assert m.STATIC_DOMAIN == "mystatic.local"
+        assert config.static_domain == "mystatic.local"
 
-    def test_module_defaults_static_domain_to_hostname(self, monkeypatch):
-        """Without STATIC_DOMAIN set, the module defaults to the machine hostname.
+    def test_config_defaults_static_domain_to_none(self):
+        """Without STATIC_DOMAIN set, the default is None
 
         Pre-conditions:
-            - STATIC_DOMAIN env var is removed (monkeypatch).
+            - STATIC_DOMAIN is absent from the environment.
         Steps:
-            1. Reload wonderwall.https_proxy.
+            1. Call validate_config.
         Expected results:
-            - m.STATIC_DOMAIN equals socket.gethostname().
+            - config.static_domain is None
         """
-        import importlib
-        import socket
-
-        # Arrange
-        monkeypatch.delenv("STATIC_DOMAIN", raising=False)
-        import wonderwall.https_proxy as m
-
-        # Act
-        importlib.reload(m)
+        # Arrange / Act
+        config = validate_config(_ENV)
 
         # Assert
-        assert m.STATIC_DOMAIN == socket.gethostname()
+        assert config.static_domain is None
+
+    def test_config_empty_static_domain_disables_static_serving(self):
+        """A set-but-empty STATIC_DOMAIN means no static domain at all.
+
+        Pre-conditions:
+            - STATIC_DOMAIN is "".
+        Steps:
+            1. Call validate_config.
+        Expected results:
+            - config.static_domain is "".
+        """
+        # Arrange
+        env = {**_ENV, "STATIC_DOMAIN": ""}
+
+        # Act
+        config = validate_config(env)
+
+        # Assert
+        assert config.static_domain == None

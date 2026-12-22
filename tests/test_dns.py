@@ -12,12 +12,14 @@ import ipaddress
 import socket
 from unittest.mock import Mock, patch
 
+from tests.helpers import make_config
 from wonderwall.dns import (
     _catch_all_other,
     _make_catch_all_a,
     _resolve_a,
     run_dns_server,
 )
+from wonderwall.support.host_patterns import TrustedNames, parse_allowed_hosts
 
 INTERNAL_NET = ipaddress.ip_network("172.128.0.0/24")
 FALLBACK = "1.2.3.4"
@@ -131,6 +133,136 @@ class TestResolveA:
         assert result == "172.128.0.10"
 
 
+ALLOWED = parse_allowed_hosts("example.com")
+TRUSTED = TrustedNames.parse(None)
+
+
+class TestResolveATrust:
+    def test_untrusted_name_is_not_looked_up(self):
+        """A name outside the allowlist and trusted set never reaches the resolver.
+
+        Pre-conditions:
+            - ALLOWED_HOSTS is example.com, INTERNAL_NET is set, default trusted set.
+        Steps:
+            1. Call _resolve_a for an exfiltration-style name.
+        Expected results:
+            - None is returned and socket.getaddrinfo is never called.
+        """
+        # Arrange
+        with patch("socket.getaddrinfo") as gai:
+            # Act
+            result = _resolve_a(
+                "secret-DATA.exfil.attacker.net",
+                INTERNAL_NET,
+                FALLBACK,
+                ALLOWED,
+                TRUSTED,
+            )
+
+        # Assert
+        assert result is None
+        gai.assert_not_called()
+
+    def test_allowed_name_is_looked_up(self):
+        """Allowed names are resolved; external results yield the fallback.
+
+        Pre-conditions:
+            - ALLOWED_HOSTS is example.com; resolver returns 8.8.8.8.
+        Steps:
+            1. Call _resolve_a for example.com.
+        Expected results:
+            - FALLBACK is returned and the resolver was called.
+        """
+        # Arrange
+        with patch("socket.getaddrinfo", return_value=_gai("8.8.8.8")) as gai:
+            # Act
+            result = _resolve_a("example.com", INTERNAL_NET, FALLBACK, ALLOWED, TRUSTED)
+
+        # Assert
+        assert result == FALLBACK
+        gai.assert_called_once()
+
+    def test_single_label_and_internal_names_are_trusted(self):
+        """Single-label and *.internal names resolve to internal IPs without being allowed.
+
+        Pre-conditions:
+            - ALLOWED_HOSTS is example.com; resolver returns an internal IP.
+        Steps:
+            1. Call _resolve_a for "postgres" and "db.internal".
+        Expected results:
+            - The internal IP is returned for both.
+        """
+        for name in ("postgres", "db.internal", "DB.Internal."):
+            # Arrange
+            with patch("socket.getaddrinfo", return_value=_gai("172.128.0.7")):
+                # Act
+                result = _resolve_a(name, INTERNAL_NET, FALLBACK, ALLOWED, TRUSTED)
+
+            # Assert
+            assert result == "172.128.0.7"
+
+    def test_trusted_but_not_allowed_external_gets_no_answer(self):
+        """A trusted name resolving outside the subnet is not answered with the fallback.
+
+        Pre-conditions:
+            - "postgres" is trusted but not allowed; resolver returns 8.8.8.8
+              (or fails).
+        Steps:
+            1. Call _resolve_a for "postgres".
+        Expected results:
+            - None is returned in both cases.
+        """
+        # Arrange / Act / Assert
+        with patch("socket.getaddrinfo", return_value=_gai("8.8.8.8")):
+            assert (
+                _resolve_a("postgres", INTERNAL_NET, FALLBACK, ALLOWED, TRUSTED) is None
+            )
+        with patch("socket.getaddrinfo", side_effect=socket.gaierror):
+            assert (
+                _resolve_a("postgres", INTERNAL_NET, FALLBACK, ALLOWED, TRUSTED) is None
+            )
+
+    def test_allowlist_matching_ignores_case_and_trailing_dot(self):
+        """Normalized names match the allowlist.
+
+        Pre-conditions:
+            - ALLOWED_HOSTS is example.com; no internal subnet.
+        Steps:
+            1. Call _resolve_a for "EXAMPLE.com.".
+        Expected results:
+            - FALLBACK is returned.
+        """
+        # Act
+        result = _resolve_a("EXAMPLE.com.", None, FALLBACK, ALLOWED, TRUSTED)
+
+        # Assert
+        assert result == FALLBACK
+
+
+class TestTrustedNames:
+    def test_custom_and_empty_configuration(self):
+        """TRUSTED_DNS_DOMAINS parsing: custom patterns, and empty disables defaults.
+
+        Pre-conditions:
+            - None.
+        Steps:
+            1. Parse a custom value and an empty value.
+        Expected results:
+            - Custom patterns match; single-label is only trusted when listed;
+              empty trusts nothing.
+        """
+        # Arrange
+        custom = TrustedNames.parse("*.corp.example.com")
+        empty = TrustedNames.parse("")
+
+        # Assert
+        assert custom.matches("a.corp.example.com")
+        assert not custom.matches("postgres")
+        assert not custom.matches("a.internal")
+        assert not empty.matches("postgres")
+        assert not empty.matches("a.internal")
+
+
 class TestCatchAllA:
     def test_returns_a_record_with_fallback_ip(self):
         """Handler without a subnet answers with the fallback IP.
@@ -204,50 +336,70 @@ class TestCatchAllOther:
 
 
 class TestRunDnsServer:
-    def test_starts_without_internal_subnet(self, monkeypatch):
+    def test_starts_without_internal_subnet(self):
         """Server starts when only the A record IP is configured.
 
         Pre-conditions:
-            - DNS_A_RECORD_IP is set to 1.2.3.4.
-            - INTERNAL_SUBNET is unset.
+            - Config has dns_a_record_ip 1.2.3.4 and no internal_subnet.
             - DirectApplication is mocked so no real server starts.
         Steps:
-            1. Call run_dns_server().
+            1. Call run_dns_server(config).
         Expected results:
             - The application's run() is called exactly once.
         """
         # Arrange
-        monkeypatch.setenv("DNS_A_RECORD_IP", "1.2.3.4")
-        monkeypatch.delenv("INTERNAL_SUBNET", raising=False)
+        config = make_config(internal_subnet=None)
         with patch("wonderwall.dns.DirectApplication") as mock_app:
             mock_app.return_value.run.return_value = None
 
             # Act
-            run_dns_server()
+            run_dns_server(config)
 
             # Assert
             mock_app.return_value.run.assert_called_once()
 
-    def test_starts_with_internal_subnet(self, monkeypatch):
+    def test_starts_with_internal_subnet(self):
         """Server starts when an internal subnet is also configured.
 
         Pre-conditions:
-            - DNS_A_RECORD_IP is set to 1.2.3.4.
-            - INTERNAL_SUBNET is set to 10.0.0.0/8.
+            - Config has dns_a_record_ip 1.2.3.4 and internal_subnet 10.0.0.0/8.
             - DirectApplication is mocked so no real server starts.
         Steps:
-            1. Call run_dns_server().
+            1. Call run_dns_server(config).
         Expected results:
             - The application's run() is called exactly once.
         """
         # Arrange
-        monkeypatch.setenv("DNS_A_RECORD_IP", "1.2.3.4")
-        monkeypatch.setenv("INTERNAL_SUBNET", "10.0.0.0/8")
+        config = make_config(internal_subnet=ipaddress.ip_network("10.0.0.0/8"))
         with patch("wonderwall.dns.DirectApplication") as mock_app:
             mock_app.return_value.run.return_value = None
 
             # Act
-            run_dns_server()
+            run_dns_server(config)
 
             # Assert
             mock_app.return_value.run.assert_called_once()
+
+    def test_binds_configured_port(self):
+        """The UDP transport listens on the configured dns_port.
+
+        Pre-conditions:
+            - Config has dns_port 5353.
+            - DirectApplication and UDPv4Transport are mocked.
+        Steps:
+            1. Call run_dns_server(config).
+        Expected results:
+            - UDPv4Transport was built with ("0.0.0.0", 5353).
+        """
+        # Arrange
+        config = make_config(dns_port=5353)
+
+        # Act
+        with (
+            patch("wonderwall.dns.DirectApplication"),
+            patch("wonderwall.dns.UDPv4Transport") as mock_transport,
+        ):
+            run_dns_server(config)
+
+        # Assert
+        mock_transport.assert_called_once_with("0.0.0.0", 5353)

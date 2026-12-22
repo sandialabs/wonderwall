@@ -8,8 +8,11 @@ Each test documents:
 and marks the Arrange / Act / Assert sections with comments.
 """
 
+import logging
 import re
 import socket
+import struct
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPMessage
 from unittest.mock import MagicMock, patch
@@ -18,8 +21,8 @@ import pytest
 import requests
 
 import wonderwall.http_proxy as static_module
-from wonderwall import proxy_config
-from wonderwall.http_proxy import HttpProxyHandler
+from tests.helpers import make_config
+from wonderwall.http_proxy import HttpProxyHandler, strip_hop_by_hop_headers
 
 # ─────────────────────────────────────────────
 # HttpProxyHandler
@@ -69,7 +72,7 @@ class TestHttpProxyHandler:
             1. Call HttpProxyHandler._proxy_request(handler, "GET").
         Expected results:
             - open_upstream_http_connection is called once with
-              ("example.com", 8080, "/proxied.txt", timeout=30).
+              (handler.config, "example.com", 8080, "/proxied.txt", timeout=30).
             - The connection's putrequest() is called once with the method and
               the URL returned by open_upstream_http_connection.
             - putheader() is called once per original header, and endheaders()
@@ -77,6 +80,9 @@ class TestHttpProxyHandler:
         """
         # Arrange
         handler = MagicMock(spec=HttpProxyHandler)
+        handler.config = make_config(
+            allowed_hosts=None, http_upstream_ports=frozenset({8080})
+        )
         handler.request_id = "reqid"
         handler.client_address = ("1.2.3.4", 5678)
         handler.path = "/proxied.txt"
@@ -88,7 +94,8 @@ class TestHttpProxyHandler:
         fake_conn.getresponse.return_value = MagicMock(
             status=200,
             getheaders=MagicMock(return_value=[("Content-Length", "5")]),
-            read=MagicMock(side_effect=[b"hello", b""]),
+            read1=MagicMock(side_effect=[b"hello", b""]),
+            length=0,  # whole declared body received
         )
         mock_open = MagicMock(
             return_value=(fake_conn, "http://example.com:8080/proxied.txt")
@@ -101,7 +108,7 @@ class TestHttpProxyHandler:
 
         # Assert
         mock_open.assert_called_once_with(
-            "example.com", 8080, "/proxied.txt", timeout=30
+            handler.config, "example.com", 8080, "/proxied.txt", timeout=30
         )
         fake_conn.putrequest.assert_called_once_with(
             "GET",
@@ -119,6 +126,46 @@ class TestHttpProxyHandler:
 
 
 class TestStaticFileServing:
+    @pytest.mark.parametrize("method", ["GET", "HEAD"])
+    @pytest.mark.parametrize(
+        ("static_domain", "host_header"),
+        [
+            ("files.local", "FILES.local"),
+            ("Files.Local", "files.local:80"),
+            ("FILES.LOCAL", "Files.Local"),
+        ],
+    )
+    def test_static_domain_match_is_case_insensitive(
+        self, static_server, method, static_domain, host_header
+    ):
+        """The Host header matches STATIC_DOMAIN regardless of letter case.
+
+        Pre-conditions:
+            - The static server is running with a mixed-case static_domain.
+            - hello.txt containing "hello world" exists in its root.
+        Steps:
+            1. Send GET/HEAD /hello.txt with a Host header differing in case
+               from the configured static_domain (optionally with a port).
+        Expected results:
+            - The file is served locally (200) rather than proxied upstream.
+            - For GET the body is "hello world".
+        """
+        # Arrange
+        static_server.configure(static_domain=static_domain)
+        (static_server.root / "hello.txt").write_text("hello world")
+
+        # Act
+        r = requests.request(
+            method,
+            f"{static_server.base_url}/hello.txt",
+            headers={"Host": host_header},
+        )
+
+        # Assert
+        assert r.status_code == 200
+        if method == "GET":
+            assert r.text == "hello world"
+
     def test_existing_file_returns_200(self, static_server):
         """An existing file is served with its contents.
 
@@ -376,7 +423,7 @@ class TestDomainFiltering:
             - Status is 502: the request was proxied and the upstream failed.
         """
         # Arrange
-        monkeypatch.setattr(static_module, "STATIC_DOMAIN", "")
+        static_server.configure(static_domain="")
 
         # Act
         r = requests.get(
@@ -401,7 +448,7 @@ class TestDomainFiltering:
             - Status is 200.
         """
         # Arrange
-        monkeypatch.setattr(static_module, "STATIC_DOMAIN", "files.example.com")
+        static_server.configure(static_domain="files.example.com")
         (static_server.root / "index.html").write_text("<h1>ok</h1>")
 
         # Act
@@ -427,7 +474,7 @@ class TestDomainFiltering:
             - Status is 200.
         """
         # Arrange
-        monkeypatch.setattr(static_module, "STATIC_DOMAIN", "files.example.com")
+        static_server.configure(static_domain="files.example.com")
         (static_server.root / "doc.txt").write_text("data")
 
         # Act
@@ -460,7 +507,7 @@ class TestProxyBehavior:
             - Status is 200 and the body is "from upstream".
         """
         # Arrange
-        monkeypatch.setattr(static_module, "STATIC_DOMAIN", "files.example.com")
+        static_server.configure(static_domain="files.example.com")
         (upstream_server.root / "proxied.txt").write_text("from upstream")
 
         # Act
@@ -486,7 +533,7 @@ class TestProxyBehavior:
             - Status is 200 and the body is empty.
         """
         # Arrange
-        monkeypatch.setattr(static_module, "STATIC_DOMAIN", "files.example.com")
+        static_server.configure(static_domain="files.example.com")
         (upstream_server.root / "headtest.html").write_text("<html></html>")
 
         # Act
@@ -512,7 +559,7 @@ class TestProxyBehavior:
             - Status is 200 and the body is "deep content".
         """
         # Arrange
-        monkeypatch.setattr(static_module, "STATIC_DOMAIN", "files.example.com")
+        static_server.configure(static_domain="files.example.com")
         subdir = upstream_server.root / "deep" / "path"
         subdir.mkdir(parents=True)
         (subdir / "file.txt").write_text("deep content")
@@ -542,7 +589,7 @@ class TestProxyBehavior:
             - Status is 404.
         """
         # Arrange
-        monkeypatch.setattr(static_module, "STATIC_DOMAIN", "files.example.com")
+        static_server.configure(static_domain="files.example.com")
 
         # Act
         r = requests.get(
@@ -566,7 +613,7 @@ class TestProxyBehavior:
             - Status is 502.
         """
         # Arrange
-        monkeypatch.setattr(static_module, "STATIC_DOMAIN", "files.example.com")
+        static_server.configure(static_domain="files.example.com")
 
         # Act
         r = requests.get(
@@ -589,7 +636,7 @@ class TestProxyBehavior:
             - Status is 400.
         """
         # Arrange
-        monkeypatch.setattr(static_module, "STATIC_DOMAIN", "files.example.com")
+        static_server.configure(static_domain="files.example.com")
 
         # Act
         r = requests.get(
@@ -618,7 +665,7 @@ class TestProxyBehavior:
             - Status is 400.
         """
         # Arrange
-        monkeypatch.setattr(static_module, "STATIC_DOMAIN", "files.example.com")
+        static_server.configure(static_domain="files.example.com")
 
         # Act
         r = requests.get(
@@ -629,6 +676,99 @@ class TestProxyBehavior:
 
         # Assert
         assert r.status_code == 400
+
+    @pytest.mark.parametrize("host", ["[fd00::5]:8080", "[::1]:8080", "[::1]", "::1"])
+    def test_ipv6_literal_host_returns_400_with_reason(
+        self, static_server, caplog, host
+    ):
+        """IPv6 literal Host values are rejected with 400 and an explicit log reason.
+
+        Pre-conditions:
+            - STATIC_DOMAIN is "files.example.com".
+            - The parametrized host is an IPv6 literal, bracketed (with or
+              without a port) or bare.
+        Steps:
+            1. GET /anything.txt with the parametrized Host header.
+        Expected results:
+            - Status is 400 (not 502 from a failed connect to a mangled name).
+            - The warning log names the IPv6 literal as the reason.
+        """
+        # Arrange
+        static_server.configure(static_domain="files.example.com")
+
+        # Act
+        with caplog.at_level(logging.WARNING):
+            r = requests.get(
+                f"{static_server.base_url}/anything.txt",
+                headers={"Host": host},
+                allow_redirects=False,
+            )
+
+        # Assert
+        assert r.status_code == 400
+        assert "Invalid IPv6 literal (not supported) in Host header" in caplog.text
+
+    @pytest.mark.parametrize("method", ["GET", "HEAD"])
+    @pytest.mark.parametrize(
+        "host", ["files.example.com:junk", "files.example.com:99999"]
+    )
+    def test_malformed_static_domain_host_returns_400(
+        self, static_server, method, host
+    ):
+        """A malformed Host naming STATIC_DOMAIN is rejected, not served statically.
+
+        Pre-conditions:
+            - STATIC_DOMAIN is "files.example.com".
+            - doc.txt exists in the static root.
+            - The parametrized host is the static domain with a bad port.
+        Steps:
+            1. Send the parametrized method for /doc.txt with that Host header.
+        Expected results:
+            - Status is 400.
+        """
+        # Arrange
+        static_server.configure(static_domain="files.example.com")
+        (static_server.root / "doc.txt").write_text("data")
+
+        # Act
+        r = requests.request(
+            method,
+            f"{static_server.base_url}/doc.txt",
+            headers={"Host": host},
+            allow_redirects=False,
+        )
+
+        # Assert
+        assert r.status_code == 400
+
+    @pytest.mark.parametrize("method", [b"GET", b"HEAD"])
+    def test_duplicate_host_naming_static_domain_returns_400(
+        self, static_server, method
+    ):
+        """Two Host headers, the first naming STATIC_DOMAIN, are rejected with 400.
+
+        Pre-conditions:
+            - STATIC_DOMAIN is "files.example.com".
+            - doc.txt exists in the static root.
+        Steps:
+            1. Send the parametrized method for /doc.txt with
+               "Host: files.example.com" then "Host: evil.com".
+        Expected results:
+            - The client receives a 400 status line.
+        """
+        # Arrange
+        static_server.configure(static_domain="files.example.com")
+        (static_server.root / "doc.txt").write_text("data")
+        request = (
+            method + b" /doc.txt HTTP/1.1\r\nHost: files.example.com\r\n"
+            b"Host: evil.com\r\nConnection: close\r\n\r\n"
+        )
+
+        # Act
+        response = _raw_http(static_server.base_url, request)
+
+        # Assert
+        assert b" 400 " in response.split(b"\r\n")[0]
 
 
 # ─────────────────────────────────────────────
@@ -653,7 +793,7 @@ class TestHttpVerbProxying:
             - Status is 200 and the body is "<method> OK".
         """
         # Arrange
-        monkeypatch.setattr(static_module, "STATIC_DOMAIN", "files.example.com")
+        static_server.configure(static_domain="files.example.com")
 
         # Act
         r = requests.request(
@@ -688,9 +828,9 @@ class TestAllowedHosts:
             - Status is 200.
         """
         # Arrange
-        monkeypatch.setattr(static_module, "STATIC_DOMAIN", "files.example.com")
-        monkeypatch.setattr(
-            static_module, "ALLOWED_HOSTS", [re.compile(r"127\.0\.0\.1")]
+        static_server.configure(
+            static_domain="files.example.com",
+            allowed_hosts=[re.compile(r"127\.0\.0\.1")],
         )
         (upstream_server.root / "hi.txt").write_text("allowed")
 
@@ -716,9 +856,9 @@ class TestAllowedHosts:
             - Status is 403.
         """
         # Arrange
-        monkeypatch.setattr(static_module, "STATIC_DOMAIN", "files.example.com")
-        monkeypatch.setattr(
-            static_module, "ALLOWED_HOSTS", [re.compile(r"allowed\.com")]
+        static_server.configure(
+            static_domain="files.example.com",
+            allowed_hosts=[re.compile(r"allowed\.com")],
         )
 
         # Act
@@ -746,8 +886,10 @@ class TestAllowedHosts:
             - Status is 200.
         """
         # Arrange
-        monkeypatch.setattr(static_module, "STATIC_DOMAIN", "files.example.com")
-        monkeypatch.setattr(static_module, "ALLOWED_HOSTS", None)
+        static_server.configure(
+            static_domain="files.example.com",
+            allowed_hosts=None,
+        )
         (upstream_server.root / "open.txt").write_text("open")
 
         # Act
@@ -761,7 +903,7 @@ class TestAllowedHosts:
         assert r.status_code == 200
 
     def test_wildcard_allowed_domain(self, static_server, upstream_server, monkeypatch):
-        """A wildcard pattern converted by _wildcard_to_regex permits matching hosts.
+        """A wildcard pattern converted by wildcard_to_regex permits matching hosts.
 
         Pre-conditions:
             - STATIC_DOMAIN is "files.example.com".
@@ -774,11 +916,13 @@ class TestAllowedHosts:
             - Status is 200.
         """
         # Arrange
-        from wonderwall.https_proxy import _wildcard_to_regex
+        from wonderwall.support.host_patterns import (
+            wildcard_to_regex as _wildcard_to_regex,
+        )
 
-        monkeypatch.setattr(static_module, "STATIC_DOMAIN", "files.example.com")
-        monkeypatch.setattr(
-            static_module, "ALLOWED_HOSTS", [_wildcard_to_regex("127.0.0.*")]
+        static_server.configure(
+            static_domain="files.example.com",
+            allowed_hosts=[_wildcard_to_regex("127.0.0.*")],
         )
         (upstream_server.root / "wc.txt").write_text("wildcard")
 
@@ -848,12 +992,179 @@ def forward_proxied_server(static_server, recording_proxy, monkeypatch):
     Returns (static_server, recording_proxy): send requests to
     static_server.base_url and inspect recording_proxy.received.
     """
-    monkeypatch.setattr(static_module, "STATIC_DOMAIN", "files.example.com")
-    monkeypatch.setattr(static_module, "ALLOWED_HOSTS", [re.compile(r"allowed\.com")])
-    monkeypatch.setattr(proxy_config, "PROXY_URL", recording_proxy.url)
-    monkeypatch.setattr(proxy_config, "NO_PROXY", [])
-    monkeypatch.setattr(proxy_config, "AUTO_PROXY", False)
+    static_server.configure(
+        static_domain="files.example.com",
+        allowed_hosts=[re.compile(r"allowed\.com")],
+        proxy_url=recording_proxy.url,
+        no_proxy=[],
+        auto_proxy=False,
+    )
     return static_server, recording_proxy
+
+
+class TestUpstreamPorts:
+    """HTTP_UPSTREAM_PORTS limits which Host-header ports are proxied."""
+
+    @pytest.fixture()
+    def direct(self, static_server, upstream_server, monkeypatch):
+        """No forward proxy; only the default port 80 is permitted."""
+        static_server.configure(
+            static_domain="files.example.com",
+            http_upstream_ports=frozenset({80}),
+            allowed_hosts=[re.compile(r"127\.0\.0\.1")],
+            proxy_url=None,
+        )
+        return static_server, upstream_server
+
+    def test_disallowed_port_returns_403_without_forward_proxy(self, direct, caplog):
+        """An allowed host on a port outside HTTP_UPSTREAM_PORTS is refused.
+
+        Pre-conditions:
+            - ALLOWED_HOSTS permits 127.0.0.1 and HTTP_UPSTREAM_PORTS is {80}.
+            - No forward proxy is configured.
+            - An upstream server on another port holds f.txt ("secret").
+        Steps:
+            1. GET /f.txt with the Host header naming the upstream's port.
+        Expected results:
+            - Status is 403 and the body does not contain "secret".
+            - A warning "Upstream port not allowed" is logged.
+        """
+        # Arrange
+        server, upstream = direct
+        (upstream.root / "f.txt").write_text("secret")
+
+        # Act
+        with caplog.at_level(logging.WARNING):
+            response = _raw_request(
+                server.base_url, "GET", "/f.txt", f"127.0.0.1:{upstream.port}"
+            )
+
+        # Assert
+        assert response.startswith(b"HTTP/1.1 403")
+        assert b"secret" not in response
+        assert "Upstream port not allowed" in caplog.text
+
+    def test_allowed_port_is_proxied_without_forward_proxy(self, direct, monkeypatch):
+        """A port listed in HTTP_UPSTREAM_PORTS is proxied.
+
+        Pre-conditions:
+            - ALLOWED_HOSTS permits 127.0.0.1; no forward proxy is configured.
+            - HTTP_UPSTREAM_PORTS includes the upstream server's port.
+            - The upstream holds f.txt ("hello").
+        Steps:
+            1. GET /f.txt with the Host header naming the upstream's port.
+        Expected results:
+            - Status is 200 and the body is "hello".
+        """
+        # Arrange
+        server, upstream = direct
+        (upstream.root / "f.txt").write_text("hello")
+        server.configure(http_upstream_ports=frozenset({80, upstream.port}))
+
+        # Act
+        response = _raw_request(
+            server.base_url, "GET", "/f.txt", f"127.0.0.1:{upstream.port}"
+        )
+
+        # Assert
+        assert response.startswith(b"HTTP/1.1 200")
+        assert response.endswith(b"hello")
+
+    def test_disallowed_port_returns_403_with_forward_proxy(
+        self, forward_proxied_server, monkeypatch
+    ):
+        """An allowed host on a disallowed port never reaches the forward proxy.
+
+        Pre-conditions:
+            - ALLOWED_HOSTS permits allowed.com and HTTP_UPSTREAM_PORTS is {80}.
+            - A recording forward proxy is configured.
+        Steps:
+            1. GET /x with Host "allowed.com:8080".
+        Expected results:
+            - Status is 403.
+            - The forward proxy received no requests.
+        """
+        # Arrange
+        server, stub = forward_proxied_server
+        server.configure(http_upstream_ports=frozenset({80}))
+
+        # Act
+        response = _raw_request(server.base_url, "GET", "/x", "allowed.com:8080")
+
+        # Assert
+        assert response.startswith(b"HTTP/1.1 403")
+        assert stub.received == []
+
+    def test_allowed_port_goes_through_forward_proxy(
+        self, forward_proxied_server, monkeypatch
+    ):
+        """A permitted non-default port is forwarded to the forward proxy.
+
+        Pre-conditions:
+            - ALLOWED_HOSTS permits allowed.com and HTTP_UPSTREAM_PORTS is {80, 8080}.
+            - A recording forward proxy is configured.
+        Steps:
+            1. GET /x with Host "allowed.com:8080".
+        Expected results:
+            - Status is 200.
+            - The forward proxy received "GET http://allowed.com:8080/x HTTP/1.1".
+        """
+        # Arrange
+        server, stub = forward_proxied_server
+        server.configure(http_upstream_ports=frozenset({80, 8080}))
+
+        # Act
+        response = _raw_request(server.base_url, "GET", "/x", "allowed.com:8080")
+
+        # Assert
+        assert response.startswith(b"HTTP/1.1 200")
+        assert stub.received == ["GET http://allowed.com:8080/x HTTP/1.1"]
+
+    def test_missing_port_defaults_to_80(self, forward_proxied_server, monkeypatch):
+        """A Host without a port is treated as port 80, which is permitted by default.
+
+        Pre-conditions:
+            - ALLOWED_HOSTS permits allowed.com and HTTP_UPSTREAM_PORTS is {80}.
+            - A recording forward proxy is configured.
+        Steps:
+            1. GET /x with Host "allowed.com".
+        Expected results:
+            - Status is 200.
+            - The forward proxy received "GET http://allowed.com/x HTTP/1.1".
+        """
+        # Arrange
+        server, stub = forward_proxied_server
+        server.configure(http_upstream_ports=frozenset({80}))
+
+        # Act
+        response = _raw_request(server.base_url, "GET", "/x", "allowed.com")
+
+        # Assert
+        assert response.startswith(b"HTTP/1.1 200")
+        assert stub.received == ["GET http://allowed.com/x HTTP/1.1"]
+
+    @pytest.mark.parametrize("port", ["8o", "99999", "0", ""])
+    def test_invalid_port_is_400_not_403(self, forward_proxied_server, port):
+        """Invalid ports are rejected as malformed before the port allowlist applies.
+
+        Pre-conditions:
+            - ALLOWED_HOSTS permits allowed.com; a recording forward proxy is configured.
+            - The Host port is non-numeric, out of range, zero or empty.
+        Steps:
+            1. GET /x with Host "allowed.com:<port>".
+        Expected results:
+            - Status is 400 (not 403, and not a silent default to 80).
+            - The forward proxy received no requests.
+        """
+        # Arrange
+        server, stub = forward_proxied_server
+
+        # Act
+        response = _raw_request(server.base_url, "GET", "/x", f"allowed.com:{port}")
+
+        # Assert
+        assert response.startswith(b"HTTP/1.1 400")
+        assert stub.received == []
 
 
 class TestRequestTargetValidation:
@@ -1318,7 +1629,7 @@ class TestRepeatedHeaderForwarding:
         ]
 
         # Act
-        result = static_module._strip_hop_by_hop(items, ["Keep-Alive, x-foo"])
+        result = strip_hop_by_hop_headers(items, ["Keep-Alive, x-foo"])
 
         # Assert
         assert result == [("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")]
@@ -1398,8 +1709,10 @@ class TestProxyThroughRealSquid:
             - Status is 200.
         """
         # Arrange
-        monkeypatch.setattr(proxy_config, "PROXY_URL", real_squid_proxy)
-        monkeypatch.setattr(proxy_config, "NO_PROXY", [])
+        static_server.configure(
+            proxy_url=real_squid_proxy,
+            no_proxy=[],
+        )
 
         # Act
         r = requests.get(
@@ -1436,9 +1749,9 @@ class TestHostHeaderLogInjection:
             - No log message contains "\\n" or "\\r".
         """
         # Arrange
-        monkeypatch.setattr(static_module, "STATIC_DOMAIN", "files.example.com")
-        monkeypatch.setattr(
-            static_module, "ALLOWED_HOSTS", [re.compile(r"allowed\.com")]
+        static_server.configure(
+            static_domain="files.example.com",
+            allowed_hosts=[re.compile(r"allowed\.com")],
         )
         port = int(static_server.base_url.rsplit(":", 1)[1])
         data = (
@@ -1461,3 +1774,171 @@ class TestHostHeaderLogInjection:
         assert caplog.records
         for record in caplog.records:
             assert "\n" not in record.getMessage() and "\r" not in record.getMessage()
+
+
+# ─────────────────────────────────────────────
+# Upstream failures while relaying the response
+#
+# The upstream is a one-shot raw socket server so it can send a deliberately
+# truncated or malformed response and then reset or close the connection. The
+# client side is a raw keep-alive socket: without the fix the proxy either
+# appends a 502 response to the body or leaves the connection open waiting for
+# the rest of Content-Length, so a read-until-EOF either sees "502" or times out.
+# ─────────────────────────────────────────────
+
+_TRUNCATED_RESPONSE = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789"
+
+
+@pytest.fixture()
+def raw_upstream():
+    """Factory starting a one-shot upstream that sends canned bytes then resets or closes.
+
+    Call ``raw_upstream(response, reset=...)``; it returns ``(port, release)``. The
+    upstream accepts one connection, reads the request headers, sends ``response``,
+    then aborts with a TCP RST (``reset=True``, SO_LINGER 0) or closes cleanly.
+
+    With ``reset=True`` the upstream waits for ``release.set()`` before resetting.
+    An RST makes the proxy's kernel discard data the proxy has not read yet, so
+    the test releases the reset only after the relayed bytes reached the client.
+    """
+    threads = []
+
+    def start(response: bytes, reset: bool) -> tuple[int, threading.Event]:
+        release = threading.Event()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        srv.settimeout(5.0)
+
+        def serve():
+            with srv:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.settimeout(5.0)
+                    received = b""
+                    while b"\r\n\r\n" not in received:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            return
+                        received += chunk
+                    conn.sendall(response)
+                    if reset:
+                        release.wait(timeout=3.0)
+                        conn.setsockopt(
+                            socket.SOL_SOCKET,
+                            socket.SO_LINGER,
+                            struct.pack("ii", 1, 0),
+                        )
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        threads.append(thread)
+        return srv.getsockname()[1], release
+
+    yield start
+
+    for thread in threads:
+        thread.join(timeout=2.0)
+
+
+def _keepalive_request(
+    base_url: str,
+    host: str,
+    timeout: float = 3.0,
+    close: bool = False,
+    on_receive=None,
+) -> bytes:
+    """Send a GET over a raw socket and read until the server closes it.
+
+    The request is keep-alive unless ``close`` is set, so only the proxy deciding
+    to close ends the read. ``on_receive(received)`` is called after each chunk.
+    Fails the test if the server neither closes the connection nor stops sending
+    within ``timeout`` seconds (guards against a client hang).
+    """
+    port = int(base_url.rsplit(":", 1)[1])
+    connection = "Connection: close\r\n" if close else ""
+    data = f"GET /file.bin HTTP/1.1\r\nHost: {host}\r\n{connection}\r\n".encode()
+    received = b""
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+        s.sendall(data)
+        try:
+            while chunk := s.recv(4096):
+                received += chunk
+                if on_receive is not None:
+                    on_receive(received)
+        except TimeoutError:
+            pytest.fail(f"proxy left the client connection open; got {received!r}")
+        except ConnectionResetError:
+            pass  # an abort by RST is also an acceptable way to end the connection
+    return received
+
+
+class TestUpstreamFailureMidResponse:
+    @pytest.mark.parametrize("reset", [True, False], ids=["reset", "clean-close"])
+    def test_upstream_failure_mid_body_aborts_client_connection(
+        self, static_server, raw_upstream, reset
+    ):
+        """An upstream failure after the headers were relayed closes the client connection.
+
+        Pre-conditions:
+            - STATIC_DOMAIN is "files.example.com", so requests are proxied.
+            - A raw upstream replies 200 with Content-Length 100 but sends only
+              10 body bytes, then resets (reset) or closes cleanly (clean-close).
+              The reset is held back until the client has received those bytes.
+        Steps:
+            1. Send a keep-alive GET through the proxy for the raw upstream.
+            2. Read until the proxy closes the connection, releasing the upstream
+               reset once the 10 body bytes have arrived.
+        Expected results:
+            - The response starts with the upstream's 200 status line.
+            - The body is exactly the 10 bytes the upstream sent.
+            - No 502 response was written into the stream.
+            - The proxy closed the connection instead of leaving it open.
+        """
+        # Arrange
+        static_server.configure(static_domain="files.example.com")
+        port, release = raw_upstream(_TRUNCATED_RESPONSE, reset=reset)
+
+        def release_once_body_relayed(received):
+            if received.endswith(b"0123456789"):
+                release.set()
+
+        # Act
+        received = _keepalive_request(
+            static_server.base_url,
+            f"127.0.0.1:{port}",
+            on_receive=release_once_body_relayed,
+        )
+
+        # Assert
+        assert received.startswith(b"HTTP/1.1 200")
+        head, _, body = received.partition(b"\r\n\r\n")
+        assert b"content-length: 100" in head.lower()
+        assert body == b"0123456789"
+        assert b"502" not in received and b"Bad Gateway" not in received
+
+    def test_upstream_bad_status_line_returns_502(self, static_server, raw_upstream):
+        """A malformed upstream status line, before any headers were sent, yields 502.
+
+        Pre-conditions:
+            - STATIC_DOMAIN is "files.example.com", so requests are proxied.
+            - A raw upstream replies with a line that is not an HTTP status line,
+              then closes the connection.
+        Steps:
+            1. Send a GET with "Connection: close" through the proxy for the raw
+               upstream (the 502 is a complete response, so the connection may
+               otherwise stay open).
+        Expected results:
+            - The client receives a 502 Bad Gateway response.
+        """
+        # Arrange
+        static_server.configure(static_domain="files.example.com")
+        port, _ = raw_upstream(b"GARBAGE NOT HTTP\r\n\r\n", reset=False)
+
+        # Act
+        received = _keepalive_request(
+            static_server.base_url, f"127.0.0.1:{port}", close=True
+        )
+
+        # Assert
+        assert received.startswith(b"HTTP/1.1 502")

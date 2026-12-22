@@ -47,40 +47,24 @@ async def _handle_forward_connection(
     log.info("[%s] %s → :%d → %s", request_id, addr, listen_port, target_label)
     transfer_stats = TransferStats(request_id, addr, target_label)
 
-    async def client_to_target():
-        try:
-            while data := await client_r.read(4096):
-                target_w.write(data)
-                transfer_stats.bytes_upstream += len(data)
-                await target_w.drain()
-                transfer_stats.log_transfer_update()
-        except (ConnectionError, OSError, asyncio.IncompleteReadError) as e:
-            log.warning(
-                "[%s] %s → :%d → %s: client-to-target error: %s",
-                request_id,
-                addr,
-                listen_port,
-                target_label,
-                e,
-            )
-        finally:
-            try:
-                target_w.write_eof()
-            except OSError as e:
-                log.warning(
-                    "[%s] %s → :%d → %s: error sending EOF to target: %s",
-                    request_id,
-                    addr,
-                    listen_port,
-                    target_label,
-                    e,
-                )
-
-    await asyncio.gather(
-        client_to_target(),
-        relay(target_r, client_w, transfer_stats),
-    )
-    client_w.close()
+    prefix = f"[{request_id}] {addr} → :{listen_port} → {target_label}: "
+    try:
+        await asyncio.gather(
+            relay(
+                client_r,
+                target_w,
+                transfer_stats,
+                upstream=True,
+                label=prefix + "client-to-target: ",
+            ),
+            relay(
+                target_r, client_w, transfer_stats, label=prefix + "target-to-client: "
+            ),
+        )
+    finally:
+        target_w.close()
+        client_w.close()
+        transfer_stats.log_transfer_update(True)
 
 
 async def start_port_forwarders(
