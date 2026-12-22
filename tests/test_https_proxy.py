@@ -215,14 +215,18 @@ class TestHandleTls:
             reader, writer = self._make_client(build_client_hello("anything.com"))
             mock_open = AsyncMock(side_effect=ConnectionRefusedError("no upstream in test"))
             original_allowed, original_static = proxy_module.ALLOWED_HOSTS, proxy_module.STATIC_DOMAIN
+            original_proxy_url = proxy_config.PROXY_URL
+
             try:
                 proxy_module.ALLOWED_HOSTS = None
                 proxy_module.STATIC_DOMAIN = ""
+                proxy_config.PROXY_URL = None
                 with patch("asyncio.open_connection", mock_open):
                     await handle_tls(reader, writer)
             finally:
                 proxy_module.ALLOWED_HOSTS = original_allowed
                 proxy_module.STATIC_DOMAIN = original_static
+                proxy_config.PROXY_URL = original_proxy_url
             # Connection was attempted (not blocked by host filtering)
             mock_open.assert_called_once_with("anything.com", proxy_module.UPSTREAM_PORT)
 
@@ -233,14 +237,17 @@ class TestHandleTls:
             reader, writer = self._make_client(build_client_hello("good.com"))
             mock_open = AsyncMock(side_effect=ConnectionRefusedError("no upstream in test"))
             original_allowed, original_static = proxy_module.ALLOWED_HOSTS, proxy_module.STATIC_DOMAIN
+            original_proxy_url = proxy_config.PROXY_URL
             try:
                 proxy_module.ALLOWED_HOSTS = [_wildcard_to_regex("good.com")]
                 proxy_module.STATIC_DOMAIN = ""
+                proxy_config.PROXY_URL = None
                 with patch("asyncio.open_connection", mock_open):
                     await handle_tls(reader, writer)
             finally:
                 proxy_module.ALLOWED_HOSTS = original_allowed
                 proxy_module.STATIC_DOMAIN = original_static
+                proxy_config.PROXY_URL = original_proxy_url
             mock_open.assert_called_once_with("good.com", proxy_module.UPSTREAM_PORT)
 
         asyncio.run(_test())
