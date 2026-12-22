@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.4.4
+
+- Changes the container build to use `python:3.13-slim` as the base image.
+
 ## v0.4.3
 
 - Fixes the HTTP proxy corrupting responses when the upstream fails mid-body. If the upstream reset the connection after the response headers had been relayed, a complete `502 Bad Gateway` response was written into the body already announced to the client; if it closed before sending all of `Content-Length`, the request was logged as successful. In both cases the client connection was kept open and the client hung waiting for the rest of the body. The proxy now closes the client connection without writing anything further, so the client sees a truncated response. Body bytes are now relayed as they arrive rather than in 8 KiB blocks, so data the upstream sent before failing reaches the client. Upstream protocol errors before the headers (e.g. a malformed status line) now return `502` instead of dropping the connection, and the upstream connection is closed on errors too.
