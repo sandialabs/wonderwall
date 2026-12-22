@@ -1,9 +1,8 @@
 import logging
 import os
 import sys
-from typing import List
 
-LOG_LEVEL = os.environ.get("LOG_LEVEL", logging.INFO)
+from wonderwall.config import parse_log_file, parse_log_level
 
 
 def setup_logger():
@@ -16,12 +15,12 @@ def setup_logger():
         for handler in logger.handlers:
             logger.removeHandler(handler)
 
-    log_file_location = os.environ.get("LOG_FILE", None)
+    log_file_location = parse_log_file(os.environ.get("LOG_FILE"))
     log_format = "%(asctime)-15s.%(msecs)03d [%(name)-24s][%(levelname)-8s] %(message)s"
 
     formatter = logging.Formatter(log_format, "%Y-%m-%dT%H:%M:%S")
 
-    handlers: List[logging.Handler] = [logging.StreamHandler(stream=sys.stdout)]
+    handlers: list[logging.Handler] = [logging.StreamHandler(stream=sys.stdout)]
 
     if log_file_location is not None:
         handlers.append(logging.FileHandler(log_file_location))
@@ -34,4 +33,12 @@ def setup_logger():
         handler.setFormatter(formatter)
         root_logger.addHandler(handler)
 
-    root_logger.setLevel(LOG_LEVEL)
+    # An invalid LOG_LEVEL falls back to INFO so logging always comes up;
+    # validate_config() reports the bad value.
+    level = parse_log_level(os.environ.get("LOG_LEVEL"))
+    root_logger.setLevel(logging.INFO if level is None else level)
+    # Have the root logger announce if the logging level is None
+    if level is None:
+        root_logger.warning(
+            "Invalid Logging Level '%r' provided, defaulting to INFO", level
+        )

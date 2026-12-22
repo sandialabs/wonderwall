@@ -8,6 +8,8 @@ import socket
 import time
 import urllib.parse
 
+from wonderwall.config import env_int
+
 log = logging.getLogger(__name__)
 
 _PROXY_ENV_VARS = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
@@ -108,7 +110,12 @@ async def _connect_via_proxy(
 
     try:
         response = await reader.readuntil(b"\r\n\r\n")
-    except (ConnectionError, OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as e:
+    except (
+        ConnectionError,
+        OSError,
+        asyncio.IncompleteReadError,
+        asyncio.LimitOverrunError,
+    ) as e:
         writer.close()
         raise ConnectionError(
             f"no valid response from proxy {proxy_host}:{proxy_port} for CONNECT {target}: {e}"
@@ -130,18 +137,25 @@ def _proxy_cache_valid() -> bool:
     return AUTO_PROXY and time.monotonic() < _proxy_unresolvable_until
 
 
-def _record_proxy_unresolvable(proxy_host: str, target_hostname: str, error: Exception) -> None:
+def _record_proxy_unresolvable(
+    proxy_host: str, target_hostname: str, error: Exception
+) -> None:
     """Cache that proxy_host is currently unresolvable for AUTO_PROXY_RECHECK_SECONDS."""
     global _proxy_unresolvable_until
     _proxy_unresolvable_until = time.monotonic() + AUTO_PROXY_RECHECK_SECONDS
     log.warning(
         "AUTO_PROXY: proxy host %r could not be resolved (%s); falling back to a direct "
         "connection to %s and skipping the proxy for %ss",
-        proxy_host, error, target_hostname, AUTO_PROXY_RECHECK_SECONDS,
+        proxy_host,
+        error,
+        target_hostname,
+        AUTO_PROXY_RECHECK_SECONDS,
     )
 
 
-async def open_upstream_connection(hostname: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+async def open_upstream_connection(
+    hostname: str, port: int
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     """Open a connection to (hostname, port) for TLS pass-through, routing through
     the configured forward proxy (PROXY_URL) via HTTP CONNECT unless hostname is
     bypassed by NO_PROXY.
@@ -198,6 +212,10 @@ def open_upstream_http_connection(
     """
     if PROXY_URL is None or _hostname_bypasses_proxy(hostname, NO_PROXY):
         return http.client.HTTPConnection(hostname, port, timeout=timeout), path
+    if not path.startswith("/"):
+        # Guard against authority confusion: "@evil.com/x" appended to "http://allowed.com"
+        # would make allowed.com userinfo and evil.com the host.
+        raise ValueError(f"path must be origin-form (start with '/'): {path!r}")
     proxy_host, proxy_port = _parse_proxy_host_port(PROXY_URL)
     proxied_target = f"http://{hostname}{'' if port == 80 else f':{port}'}{path}"
     if AUTO_PROXY:
@@ -210,11 +228,21 @@ def open_upstream_http_connection(
             _record_proxy_unresolvable(proxy_host, hostname, e)
             return http.client.HTTPConnection(hostname, port, timeout=timeout), path
         return conn, proxied_target
-    return http.client.HTTPConnection(proxy_host, proxy_port, timeout=timeout), proxied_target
+    return http.client.HTTPConnection(
+        proxy_host, proxy_port, timeout=timeout
+    ), proxied_target
 
 
 PROXY_URL = _get_proxy_url()  # None = no forward proxy configured
-NO_PROXY = _parse_no_proxy(_first_nonempty_env(_NO_PROXY_ENV_VARS, os.environ))  # bypass hostnames/suffixes
-AUTO_PROXY = _env_flag("AUTO_PROXY")  # if True, fall back to a direct connection when the proxy host can't be resolved
-AUTO_PROXY_RECHECK_SECONDS = int(os.getenv("AUTO_PROXY_RECHECK_SECONDS", "30"))  # how long to skip a proxy found unresolvable
-_proxy_unresolvable_until = 0.0  # monotonic timestamp; while now < this, AUTO_PROXY skips the proxy entirely
+NO_PROXY = _parse_no_proxy(
+    _first_nonempty_env(_NO_PROXY_ENV_VARS, os.environ)
+)  # bypass hostnames/suffixes
+AUTO_PROXY = _env_flag(
+    "AUTO_PROXY"
+)  # if True, fall back to a direct connection when the proxy host can't be resolved
+AUTO_PROXY_RECHECK_SECONDS = env_int(
+    "AUTO_PROXY_RECHECK_SECONDS", 30, 0
+)  # how long to skip a proxy found unresolvable
+_proxy_unresolvable_until = (
+    0.0  # monotonic timestamp; while now < this, AUTO_PROXY skips the proxy entirely
+)

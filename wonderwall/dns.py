@@ -11,11 +11,12 @@ from nserver.application import DirectApplication
 from nserver.rules import ALL_QTYPES
 from nserver.transport import UDPv4Transport
 
+from wonderwall.config import env_int
 from wonderwall.https_proxy import _parse_allowed_hosts
 
 log = logging.getLogger(__name__)
 
-DNS_PORT = int(os.getenv("DNS_PORT", "53"))
+DNS_PORT = env_int("DNS_PORT", 53, 1, 65535)
 DNS_A_RECORD_IP = os.getenv("DNS_A_RECORD_IP", None)
 INTERNAL_SUBNET = os.getenv("INTERNAL_SUBNET", None)
 ALLOWED_HOSTS = _parse_allowed_hosts(os.getenv("ALLOWED_HOSTS"))
@@ -30,9 +31,7 @@ def _resolve_a(
     Returns None for non-allowed hosts.
     """
     # Check if host is allowed (if allowed_hosts is configured)
-    is_allowed = allowed_hosts is None or any(
-        p.fullmatch(name) for p in allowed_hosts
-    )
+    is_allowed = allowed_hosts is None or any(p.fullmatch(name) for p in allowed_hosts)
 
     # If no internal network is configured, return fallback for allowed hosts
     if internal_network is None:
@@ -57,7 +56,11 @@ def _resolve_a(
         log.debug("Failed to resolve %s: %s", name, e)
         # If DNS resolution fails and host is allowed, return fallback
         if is_allowed:
-            log.debug("Host %s is allowed, DNS resolution failed, returning fallback %s", name, fallback_ip)
+            log.debug(
+                "Host %s is allowed, DNS resolution failed, returning fallback %s",
+                name,
+                fallback_ip,
+            )
             return fallback_ip
         return None
 
@@ -102,7 +105,7 @@ def _make_catch_all_a(internal_network, fallback_ip, allowed_hosts=None):
 
 def _catch_all_other(_: Query):
     """Return NOERROR with an empty answer for any non-A query type."""
-    return None  # NOERROR with empty answer — domain exists, record type unsupported
+    return  # NOERROR with empty answer — domain exists, record type unsupported
 
 
 def run_dns_server():

@@ -3,14 +3,22 @@
 import struct
 
 
-def build_client_hello(sni: str | None = None, with_extensions: bool = True) -> bytes:
-    """Build a minimal but structurally valid TLS 1.2 ClientHello packet."""
+def build_client_hello(
+    sni: str | None = None, with_extensions: bool = True, padding: int = 0
+) -> bytes:
+    """Build a minimal but structurally valid TLS 1.2 ClientHello packet.
+
+    ``padding`` adds a padding extension (RFC 7685) of that many bytes *before* the
+    SNI extension, pushing the SNI further into the record.
+    """
     random_bytes = b"\xab" * 32
     session_id = b"\x00"  # empty session ID (length=0)
     cipher_suites = struct.pack("!H", 2) + b"\x00\x2f"  # TLS_RSA_WITH_AES_128_CBC_SHA
     compression = b"\x01\x00"  # one method: null
 
     extensions_data = b""
+    if padding:
+        extensions_data += struct.pack("!HH", 0x0015, padding) + b"\x00" * padding
     if sni is not None:
         sni_bytes = sni.encode("ascii")
         # SNI extension body: list_length(2) + name_type(1) + name_length(2) + name
